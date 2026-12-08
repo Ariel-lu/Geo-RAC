@@ -1,0 +1,50 @@
+Geo-RAC Non-Commercial Academic Research License
+
+Copyright (c) 2026-2027 Geo-RAC Authors (Yaxin Song, Nanxi Chen, Mingxuan Zhao,
+Xilei Lu, Mingyuan Zhang, Cheng Deng, Zexing Tao, Haodong Liu, and Lingbo Li).
+All rights reserved.
+
+1. Definitions
+   - "Software" means the source code, configuration files, documentation, and
+     accompanying station identifier lists distributed in this repository.
+   - "Academic Research Purpose" means non-commercial scientific research,
+     peer review, reproducibility verification, academic benchmarking, and
+     non-commercial classroom instruction conducted by a university, public
+     research institute, or individual researcher.
+   - "Commercial Use" means any use of the Software or its derivatives for
+     commercial advantage, monetary compensation, paid services, commercial
+     product integration, or internal business operations of a for-profit
+     enterprise outside non-commercial academic research.
+
+2. Grant of License
+   Subject to the terms and conditions of this License, the Copyright Holders
+   hereby grant you a revocable, non-exclusive, non-transferable, royalty-free
+   license to copy, modify, execute, and distribute the Software solely for
+   Academic Research Purposes, provided that:
+   (a) this License notice and copyright statement are retained verbatim in
+       all copies or substantial portions of the Software;
+   (b) any modified files carry prominent notices stating that you changed
+       the files; and
+   (c) any publication, technical report, or public benchmark utilizing the
+       Software cites the accompanying KDD 2027 paper:
+       "Geo-RAC: Geography-Aware Retrieval-Augmented Correction for Zero-Shot
+       Downscaling of AI Weather Forecasts".
+
+3. Restrictions
+   - No Commercial Use is permitted under this License. To request a
+     commercial license, please contact the corresponding author listed in the
+     paper.
+   - You may not sublicense the Software under terms inconsistent with this
+     License.
+   - Third-party datasets referenced in the documentation (including NOAA ISD,
+     ECMWF HRES, FengWu, and NMIC/CMA observations) remain subject to their
+     respective owners' terms and licenses.
+
+4. Disclaimer of Warranty and Limitation of Liability
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   COPYRIGHT HOLDERS OR AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING
+   FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+   DEALINGS IN THE SOFTWARE.
