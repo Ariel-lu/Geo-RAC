@@ -1,4 +1,4 @@
-"""Paper §3.3 (Eqs. 2-3, Table 1, Table 12): Geography-aware four-tier candidate retrieval."""
+"""Paper §3.3 (Eqs. 2-3, Table 1, Table 2): Geography-aware four-tier candidate retrieval."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -36,11 +36,11 @@ def build_four_tier_pools(
     max_water_diff: float = 0.4,
     soft_top_m: int = 25,
 ) -> tuple[dict[str, list[str]], dict[str, int]]:
-    """Exact Paper Table 1, Table 12 & §3.6 four-tier cold-start station cascade.
+    """Exact Paper Table 1, Table 2 & §3.6 four-tier cold-start station cascade.
 
     Returns `(station_pools, tier_counts)`:
       - Tier 1: d_geo <= 150 km
-      - Tier 2: d_geo <= 500 km AND Table 12 hard filter (Delta_elev<=500m, Delta_RIX<=0.3, Delta_water<=0.4)
+      - Tier 2: d_geo <= 500 km AND Table 2 hard filter (Delta_elev<=500m, Delta_RIX<=0.3, Delta_water<=0.4)
       - Tier 3: d_geo <= 500 km sorted by soft geographic distance phi (top `soft_top_m`)
       - Tier 4: National ontology twins (`terrain == qter` & `Delta_elev <= 500m`, top `soft_top_m`);
                 empty pool falls back to raw forecast per §3.6.
