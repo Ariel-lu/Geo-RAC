@@ -1,0 +1,33 @@
+# Canonical Paper-Verbatim Configuration — FengWu AI Weather Forecasts
+source: fengwu
+splits:
+  - warm
+  - cold
+variables:
+  - t2m
+  - msl
+  - wind
+
+retrieval:
+  backend: numpy        # "numpy" (default exact L2) or "milvus" (HNSW)
+  top_k: 80
+  tier1_km: 150.0
+  tier23_km: 500.0
+  hard_filter:
+    max_elev_diff_m: 500.0
+    max_rix_diff: 0.3
+    max_water_diff: 0.4
+
+reranker:
+  n_splits: 5
+  n_estimators: 200
+  learning_rate: 0.05
+  max_depth: 6
+  num_leaves: 31
+  max_train_queries: 80000
+
+correction:
+  rel_margin: 1.0       # Adaptive neighbor selection margin Delta (min_k = 1)
+  max_k: 25
+  scalar_aggregation: arithmetic  # Verbatim Paper Eq. 5 unweighted mean
+  wind_idw_power: 1.0             # Verbatim Paper Eqs. 6-9

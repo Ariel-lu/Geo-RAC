@@ -1,27 +1,93 @@
-# Geo-RAC
+# Geo-RAC: Geography-Aware Retrieval-Augmented Correction for Zero-Shot Downscaling of AI Weather Forecasts
 
-**Geography-Aware Retrieval-Augmented Correction for Zero-Shot Downscaling of AI Weather Forecasts**
+[![Conference](https://img.shields.io/badge/KDD-2027%20Accepted-blue.svg)](https://kdd.org/)
+[![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-yellow.svg)](https://www.python.org/)
 
-*Proceedings of the 33rd ACM SIGKDD Conference on Knowledge Discovery and Data Mining V.1 (KDD 2027), San Jose, CA, USA*
+Official **Reference Implementation** for the KDD 2027 paper:
 
-Yaxin Song, Nanxi Chen*, Mingxuan Zhao, Xilei Lu, Mingyuan Zhang, Cheng Deng, Zexing Tao, Haodong Liu, and Lingbo Li
+> **Geo-RAC: Geography-Aware Retrieval-Augmented Correction for Zero-Shot Downscaling of AI Weather Forecasts**  
+> Yaxin Song, Nanxi Chen\*, Mingxuan Zhao, Xilei Lu, Mingyuan Zhang, Cheng Deng, Zexing Tao, Haodong Liu, and Lingbo Li.  
+> *Proceedings of the 33rd ACM SIGKDD Conference on Knowledge Discovery and Data Mining (KDD '27).*
 
 ---
 
 ## Overview
 
-**Geo-RAC** is a geography-aware retrieval-augmented post-processing framework for station-level downscaling of coarse gridded weather fields (e.g., FengWu AI forecasts and ECMWF HRES analysis fields) under both **warm-start** (same-station history) and **zero-shot cold-start** (unseen target stations without local archives) protocols.
+**Geo-RAC** shifts station-level meteorological downscaling from parameter-absorbed black-box regression to **explicitly retrieved, case-level traceable analog correction**:
 
-For each station-level query, Geo-RAC executes three stages:
-1. **Query Representation (`georac/retrieval.py`, `georac/ontology.py`)**: Extracts a local $9 \times 9$ gridded forecast patch (81-dim for `T2M`/`MSL`; 243-dim normalized `(U10, V10, T2M)` concatenation for wind) alongside a 15-dimensional station terrain descriptor $\mathbf{g}_s$.
-2. **Four-Tier Geography-Aware Retrieval & Reranking (`georac/ontology.py`, `georac/ranker.py`)**: Restricts cross-station search via a four-tier geographic cascade (150 km local $\rightarrow$ 500 km hard ontology filter $\rightarrow$ 500 km soft geographic ranking $\rightarrow$ national ontology twins) and reranks retrieved analogs with a pointwise LightGBM cross-station compatibility model trained via 5-fold grouped cross-validation on historical archive records.
-3. **Adaptive Neighbor Selection & Variable-Specific Correction (`georac/corrector.py`)**: Selects analogs within a learned score margin $\Delta$ up to $K_{\max}$, applies affine residual transfer (H3-B) for scalars (`T2M`, `MSL`), and applies two-stage direction blending plus along-/cross-stream rescaling for vector wind (`U10`, `V10`). Every corrected forecast retains its supporting historical analog list for case-level traceability.
+1. **Query & Terrain Representation (§3.1–3.2, Eq. 1)**: Encodes each station with a 15-dimensional terrain ontology $\mathbf{g}_s$ and extracts local $9 \times 9$ meteorological forecast patches (81-dim for `T2M`/`MSL`, 243-dim normalized joint `[U10, V10, T2M]` for wind).
+2. **Four-Tier Geography-Aware Retrieval (§3.3, Eqs. 2–3, Table 1)**:
+   - *Warm-start*: Same-station historical retrieval with $\pm 7$-day exclusion during training.
+   - *Zero-shot cold-start*: Progressive four-tier cascade (`Tier 1 ≤ 150 km` → `Tier 2 ≤ 500 km + hard ontology filter` → `Tier 3 ≤ 500 km soft terrain distance φ` → `Tier 4 national ontology twins`; empty pools fall back to raw forecasts per §3.6).
+3. **Learned Cross-Station Reranking & Analytical Correction (§3.4–3.5, Eqs. 4–9)**:
+   - 5-fold GroupKFold pointwise LightGBM reranker with per-fold feature/label isolation.
+   - Adaptive neighbor selection ($\min K = 1$, relative margin $\Delta$, cap $K_{\max}$).
+   - Variable-specific analytical correction: unweighted residual transfer (Eq. 5) for `T2M`/`MSL`, and two-stage direction blending + orthogonal along-/cross-stream component rescaling (Eqs. 6–9) for `U10`/`V10`.
 
-> **Release Scope Note**: This repository provides a clean, self-contained **academic reference implementation** aligned with the methodology described in the KDD 2027 paper. To keep the public release lightweight, reproducible on a single CPU, and free of proprietary dependencies, the following production/internal components are intentionally omitted or simplified:
-> - Distributed Milvus HNSW / HDFS infrastructure is replaced by an in-memory exact-L2 retriever (using archive-fitted $9 \times 9$ channel statistics and an optional configurable seasonal window `month_tolerance` in `configs/default.yaml`).
-> - The reranker uses a standard single-model pointwise LightGBM regressor over core meteorological and terrain-ontology features, omitting production feature augmenters (e.g., MSL-gradient/gap augmenters) and regime-specialized wind rankers.
-> - Both `first_non_empty` (Eq. 3) and `progressive_union` (minimum candidate pool size $N_{\min}$) geographic cascade modes are supported via `configs/default.yaml`.
-> - Non-redistributable NMIC/CMA surface observations and proprietary high-resolution terrain-ontology generation pipelines are omitted; all normalization statistics, ranking models, and correction coefficients are estimated strictly on the historical archive and frozen before evaluation.
+---
+
+## Scope of This Reference Implementation
+
+This repository provides a **clean, canonical, paper-verbatim reference implementation** designed for readability, community auditing, and zero-dependency reproducibility:
+
+- **Exact Paper Equations**: Implements Eq. 1 (15-dim ontology), Eqs. 2–3 (four-tier cascade), Eq. 4 (5-fold GroupKFold LTR), Eq. 5 (unweighted arithmetic residual transfer), Eqs. 6–9 (orthogonal wind correction), and §3.6 physical two-stage `fit` → `eval` freezing.
+- **Canonical Default Hyperparameters**: Uses clean default hyperparameters (`configs/default_hres.yaml`, `configs/default_fengwu.yaml`) without production-specific exhaustive grid search or deployment heuristics, so exact numbers on custom datasets may vary slightly from the tuned benchmark tables in the paper.
+- **Pluggable Vector Backends**: Defaults to a zero-dependency exact NumPy L2 backend (`georac/backends/numpy_backend.py`) for instant reproducibility, while providing an optional `MilvusBackend` adapter (`georac/backends/milvus_backend.py`) matching the Milvus HNSW deployment described in §3.2 and §4.1.
+
+---
+
+## Installation
+
+```bash
+git clone https://github.com/Ariel-lu/Geo-RAC.git
+cd Geo-RAC
+pip install -e .
+```
+
+Optional dependencies:
+```bash
+pip install -e ".[milvus]"   # For Milvus HNSW backend
+pip install -e ".[dev]"      # For running pytest suite
+```
+
+---
+
+## Quickstart (Zero-Data Synthetic Demo)
+
+Verify the complete two-stage pipeline (`Fit & Freeze` → `Blind Eval`) across both warm-start and disjoint cold-start protocols (`T2M` and `Wind`) in under 15 seconds:
+
+```bash
+python examples/synthetic_demo.py
+```
+
+Run the unit test suite:
+```bash
+pytest -v
+```
+
+---
+
+## Running on Real Datasets
+
+Prepare your dataset following [`data/README.md`](data/README.md), then execute the physical two-stage protocol:
+
+```bash
+# Phase 1: Fit & freeze all models/parameters strictly on the historical archive
+python scripts/run_georac.py \
+  --config configs/default_hres.yaml \
+  --data-root /path/to/data \
+  --model-dir artifacts/hres_models \
+  --stage fit
+
+# Phase 2: Blind evaluation on held-out test queries using frozen artifacts only
+python scripts/run_georac.py \
+  --config configs/default_hres.yaml \
+  --data-root /path/to/data \
+  --model-dir artifacts/hres_models \
+  --output-json artifacts/hres_results.json \
+  --stage eval
+```
 
 ---
 
@@ -30,122 +96,46 @@ For each station-level query, Geo-RAC executes three stages:
 ```text
 Geo-RAC/
 ├── configs/
-│   └── default.yaml                 # Paper-aligned default configuration (Table 1, §3.4-3.5, App. D)
+│   ├── default_hres.yaml          # Canonical HRES configuration
+│   └── default_fengwu.yaml        # Canonical FengWu configuration
 ├── data/
-│   ├── README.md                    # Data provenance, Parquet schema, and ontology format
-│   └── stations/
-│       ├── stations_266.txt         # 266 historical archive WMO station IDs (NOAA ISD)
-│       └── stations_1900.txt        # 1,900 disjoint cold-start station IDs for community auditing
+│   └── README.md                  # Public data sources & Parquet/JSON schemas
+├── examples/
+│   └── synthetic_demo.py          # Zero-data 1-click end-to-end demo
 ├── georac/
-│   ├── config.py                    # Dataclass configuration and YAML loader
-│   ├── ontology.py                  # 15-dim terrain descriptor, H(g_q, g_s), phi(g_q, g_s), 4-tier cascade
-│   ├── retrieval.py                 # Local exact-L2 analog retriever (scalar & wind channels)
-│   ├── ranker.py                    # Pointwise LightGBM compatibility ranker & analytic baselines
-│   ├── corrector.py                 # Adaptive selection, H3-B scalar transfer, Appendix D wind correction
-│   ├── pipeline.py                  # Unified fit/predict pipeline & L0-L7 ablation ladder
-│   └── metrics.py                   # Station-level RMSE and station-blocked bootstrap 95% CI
+│   ├── ontology.py                # Eq. 1 15-dim terrain ontology & §3.1 normalization
+│   ├── retrieval.py               # Eqs. 2-3 four-tier cascade & retrieval orchestration
+│   ├── reranker.py                # §3.4 Eq. 4 5-fold GroupKFold LightGBM LTR
+│   ├── correction.py              # §3.4 adaptive-K (min_k=1) & §3.5 Eqs. 5-9
+│   ├── pipeline.py                # §3.6 two-stage fit/freeze -> blind eval
+│   └── backends/
+│       ├── base.py                # Abstract VectorBackend interface
+│       ├── numpy_backend.py       # Default zero-dependency exact L2 backend
+│       └── milvus_backend.py      # Optional Milvus HNSW adapter
 ├── scripts/
-│   ├── generate_synthetic_data.py   # Synthetic benchmark generator (no external data required)
-│   ├── run_demo.py                  # End-to-end demo: warm/cold eval, L0-L7 ablation, bootstrap CI, traceability
-│   └── evaluate.py                  # CLI for evaluating user-supplied aligned Parquet datasets
+│   └── run_georac.py              # CLI entrypoint
 ├── tests/
-│   └── test_georac.py               # Unit and integration tests (including zero-leakage check)
-├── LICENSE                          # Non-Commercial Academic Research License
+│   └── test_georac.py             # Unit tests (cascade, self-exclusion, Eqs. 5-9)
+├── LICENSE                        # Apache-2.0
 ├── pyproject.toml
 └── requirements.txt
 ```
 
 ---
 
-## Installation
-
-Python 3.10 or later is recommended.
-
-```bash
-python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-python -m pip install -r requirements.txt
-```
-
----
-
-## Quickstart (Self-Contained Demo)
-
-Run the end-to-end synthetic benchmark without any external database or proprietary observations:
-
-```bash
-python scripts/run_demo.py
-```
-
-This runs in under 30 seconds on CPU and outputs:
-- Warm-start and cold-start RMSE comparisons across `T2M`, `MSL`, `U10`, and `V10`
-- The `L0`–`L7` cold-start component ablation ladder (Table 4 structure)
-- Station-blocked 95% bootstrap confidence intervals (Appendix F)
-- A case-level analog traceability table for an individual cold-start query
-
-To verify the unit and integration test suite:
-
-```bash
-pytest -q
-```
-
----
-
-## Evaluating on Aligned Datasets
-
-If you have prepared aligned station-level Parquet files and a station ontology JSON matching the schema documented in [data/README.md](data/README.md), run:
-
-```bash
-# Example: generate synthetic Parquet/JSON inputs to inspect the expected format
-python scripts/generate_synthetic_data.py --output-dir outputs/synthetic_data
-
-# Run cold-start evaluation on T2M with station-blocked bootstrap CIs
-python scripts/evaluate.py \
-  --history outputs/synthetic_data/history_2025.parquet \
-  --test outputs/synthetic_data/test_2026_cold.parquet \
-  --ontology outputs/synthetic_data/ontology.json \
-  --variable t2m \
-  --protocol cold_start \
-  --config configs/default.yaml \
-  --output-dir outputs/eval_t2m
-
-# Run the L0-L7 cold-start ablation ladder
-python scripts/evaluate.py \
-  --history outputs/synthetic_data/history_2025.parquet \
-  --test outputs/synthetic_data/test_2026_cold.parquet \
-  --ontology outputs/synthetic_data/ontology.json \
-  --variable t2m \
-  --ablation \
-  --output-dir outputs/ablation_t2m
-```
-
----
-
-## Data Provenance & Ethical Statement
-
-- **Public upstream sources**: Historical station observations (2025 archive, 266 stations) are drawn from the public [NOAA Integrated Surface Database (ISD)](https://www.ncei.noaa.gov/products/land-based-station/integrated-surface-database). Gridded inputs come from ECMWF HRES analysis fields and FengWu AI forecasts under their respective open research licenses.
-- **Non-redistributed evaluation observations**: 2026 surface evaluation observations from NMIC/CMA are not redistributed in this repository. In accordance with Section 5 of the paper, we release the WMO/CMA 5-digit station identifier lists ([stations_266.txt](data/stations/stations_266.txt) and [stations_1900.txt](data/stations/stations_1900.txt)) for community auditing.
-
----
-
-## License
-
-This repository is released under the **Geo-RAC Non-Commercial Academic Research License** (see [LICENSE](LICENSE)). Use for academic research, teaching, and reproducibility evaluation is permitted subject to the terms in `LICENSE`. Any commercial use requires prior written permission from the copyright holders.
-
----
-
 ## Citation
 
-If you find Geo-RAC useful in your research, please cite:
+If you find this repository helpful in your research, please cite:
 
 ```bibtex
 @inproceedings{song2027georac,
-  title     = {{Geo-RAC}: Geography-Aware Retrieval-Augmented Correction for Zero-Shot Downscaling of {AI} Weather Forecasts},
+  title     = {Geo-RAC: Geography-Aware Retrieval-Augmented Correction for Zero-Shot Downscaling of AI Weather Forecasts},
   author    = {Song, Yaxin and Chen, Nanxi and Zhao, Mingxuan and Lu, Xilei and Zhang, Mingyuan and Deng, Cheng and Tao, Zexing and Liu, Haodong and Li, Lingbo},
-  booktitle = {Proceedings of the 33rd ACM SIGKDD Conference on Knowledge Discovery and Data Mining V.1 (KDD '27)},
-  year      = {2027},
-  address   = {San Jose, CA, USA},
-  publisher = {ACM},
-  doi       = {10.1145/3862868.387165}
+  booktitle = {Proceedings of the 33rd ACM SIGKDD Conference on Knowledge Discovery and Data Mining (KDD '27)},
+  year      = {2027}
 }
 ```
+
+## License
+
+This project is licensed under the [Apache License 2.0](LICENSE).

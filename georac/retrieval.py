@@ -1,313 +1,280 @@
-"""Local vector retrieval engine for Geo-RAC (no Milvus/HDFS dependency).
-
-Implements:
-- Scalar retrieval vectors: flattened 9x9 local forecast patches (81-dim, Appendix C.3 Eq. 8)
-- Wind retrieval vectors: concatenated z-score normalized 9x9 patches of
-  (u10, v10, t2m) (243-dim, Appendix C.3 Eq. 9) with archive-derived statistics
-- Warm-start same-station search (Eq. 2) and cold-start four-tier search (Table 1)
-"""
-
+"""Paper §3.3 (Eqs. 2-3, Table 1, Table 12): Geography-aware four-tier candidate retrieval."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Iterable
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
-from georac.config import RetrievalConfig, TierConfig
-from georac.ontology import StationOntology
+from georac.backends.base import VectorBackend
+from georac.backends.numpy_backend import ExactNumpyBackend
+from georac.ontology import SOFT_TERRAIN_KEYS, compute_archive_minmax_stats, haversine_km
+
+SEVEN_DAYS_S = 7 * 86400
+TWO_WEEKS_S = 14 * 86400
 
 
-def _circular_month_diff(m1: np.ndarray, m2: int) -> np.ndarray:
-    diff = np.abs(m1.astype(np.int32) - int(m2))
-    return np.minimum(diff, 12 - diff)
+def build_four_tier_pools(
+    query_sids: list[str],
+    archive_sids: list[str],
+    sid_to_idx: dict[str, int],
+    st_arr: dict[str, np.ndarray],
+    *,
+    exclude_self: bool,
+    tier1_km: float = 150.0,
+    tier23_km: float = 500.0,
+    max_elev_diff_m: float = 500.0,
+    max_rix_diff: float = 0.3,
+    max_water_diff: float = 0.4,
+    soft_top_m: int = 25,
+) -> tuple[dict[str, list[str]], dict[str, int]]:
+    """Exact Paper Table 1, Table 12 & §3.6 four-tier cold-start station cascade.
 
+    Returns `(station_pools, tier_counts)`:
+      - Tier 1: d_geo <= 150 km
+      - Tier 2: d_geo <= 500 km AND Table 12 hard filter (Delta_elev<=500m, Delta_RIX<=0.3, Delta_water<=0.4)
+      - Tier 3: d_geo <= 500 km sorted by soft geographic distance phi (top `soft_top_m`)
+      - Tier 4: National ontology twins (`terrain == qter` & `Delta_elev <= 500m`, top `soft_top_m`);
+                empty pool falls back to raw forecast per §3.6.
+    """
+    h_idx = np.array([sid_to_idx[s] for s in archive_sids], dtype=np.int32)
+    h_lat, h_lon = st_arr["lat"][h_idx], st_arr["lon"][h_idx]
+    h_elev = st_arr["elev"][h_idx]
+    h_rix5k = st_arr["rix5k"][h_idx]
+    h_water = st_arr["water"][h_idx]
+    h_ter = st_arr["terrain"][h_idx]
 
-@dataclass
-class WindChannelStats:
-    """Channel-wise standardization statistics fitted strictly on the historical archive."""
+    s_min, s_rng = compute_archive_minmax_stats(archive_sids, sid_to_idx, st_arr)
+    h_soft = np.column_stack([st_arr[k][h_idx] for k in SOFT_TERRAIN_KEYS]).astype(np.float64)
+    h_soft_n = (h_soft - s_min) / s_rng
 
-    mean_u10: float
-    std_u10: float
-    mean_v10: float
-    std_v10: float
-    mean_t2m: float
-    std_t2m: float
+    counts = {
+        "tier1_station_count": 0,
+        "tier2_station_count": 0,
+        "tier3_station_count": 0,
+        "tier4_station_count": 0,
+        "fallback_station_count": 0,
+        "total_query_stations": len(query_sids),
+    }
 
-    @classmethod
-    def fit(cls, history_df: pd.DataFrame) -> WindChannelStats:
-        def _stats(col: str) -> tuple[float, float]:
-            arr = np.vstack([np.asarray(x, dtype=np.float64).ravel() for x in history_df[col]])
-            mu = float(np.nanmean(arr))
-            sd = float(np.nanstd(arr))
-            return mu, sd if sd >= 1e-6 else 1.0
+    pools: dict[str, list[str]] = {}
+    for qsid in query_sids:
+        qi = sid_to_idx[qsid]
+        allowed = (h_idx != qi) if exclude_self else np.ones(len(h_idx), dtype=bool)
 
-        mu_u, sd_u = _stats("patch_u10")
-        mu_v, sd_v = _stats("patch_v10")
-        mu_t, sd_t = _stats("patch_t2m")
-        return cls(mu_u, sd_u, mu_v, sd_v, mu_t, sd_t)
+        qlat, qlon = float(st_arr["lat"][qi]), float(st_arr["lon"][qi])
+        qelev = float(st_arr["elev"][qi])
+        qrix5k = float(st_arr["rix5k"][qi])
+        qwater = float(st_arr["water"][qi])
+        qter = int(st_arr["terrain"][qi])
+
+        d_geo = haversine_km(np.full(len(h_idx), qlat), np.full(len(h_idx), qlon), h_lat, h_lon)
+        d_elev = np.abs(h_elev - qelev)
+        d_rix = np.abs(h_rix5k - qrix5k)
+        d_water = np.abs(h_water - qwater)
+
+        q_soft = np.array([st_arr[k][qi] for k in SOFT_TERRAIN_KEYS], dtype=np.float64)
+        phi = np.linalg.norm(h_soft_n - (q_soft - s_min) / s_rng, axis=1)
+
+        t1 = np.nonzero(allowed & (d_geo <= tier1_km))[0]
+        if len(t1) > 0:
+            chosen = t1
+            counts["tier1_station_count"] += 1
+        else:
+            hard = (d_elev <= max_elev_diff_m) & (d_rix <= max_rix_diff) & (d_water <= max_water_diff)
+            t2 = np.nonzero(allowed & (d_geo <= tier23_km) & hard)[0]
+            if len(t2) > 0:
+                chosen = t2[np.argsort(phi[t2])[:soft_top_m]]
+                counts["tier2_station_count"] += 1
+            else:
+                t3 = np.nonzero(allowed & (d_geo <= tier23_km))[0]
+                if len(t3) > 0:
+                    chosen = t3[np.argsort(phi[t3])[:soft_top_m]]
+                    counts["tier3_station_count"] += 1
+                else:
+                    t4 = np.nonzero(allowed & (h_ter == qter) & (d_elev <= max_elev_diff_m))[0]
+                    if len(t4) > 0:
+                        chosen = t4[np.argsort(phi[t4])[:soft_top_m]]
+                        counts["tier4_station_count"] += 1
+                    else:
+                        chosen = np.array([], dtype=np.int64)
+                        counts["fallback_station_count"] += 1
+
+        pool = [archive_sids[int(j)] for j in chosen]
+        if exclude_self:
+            assert qsid not in pool, f"Self-station leakage detected for {qsid}!"
+        pools[qsid] = pool
+    return pools, counts
 
 
 def extract_retrieval_vectors(
-    df: pd.DataFrame,
-    variable: str,
-    wind_stats: WindChannelStats | None = None,
-) -> np.ndarray:
-    """Build retrieval matrix (N, D) from local 9x9 forecast patches (Appendix C.3)."""
-    if variable in {"t2m", "msl"}:
-        col = f"patch_{variable}"
-        if col not in df.columns:
-            raise ValueError(f"Missing scalar patch column '{col}'.")
-        return np.vstack([np.asarray(x, dtype=np.float32).ravel() for x in df[col]])
+    parquet_path: Path,
+    var: str,
+    wind_norm_stats: dict[str, tuple[float, float]] | None = None,
+) -> tuple[np.ndarray, dict[str, tuple[float, float]] | None]:
+    """Extract 81-dim scalar or 243-dim normalized joint wind+T2M retrieval vectors (§3.2)."""
+    pf = pq.ParquetFile(parquet_path)
+    schema = set(pf.schema_arrow.names)
 
-    if variable == "wind":
-        for col in ("patch_u10", "patch_v10", "patch_t2m"):
-            if col not in df.columns:
-                raise ValueError(f"Missing wind retrieval patch column '{col}'.")
-        if wind_stats is None:
-            raise ValueError("wind_stats must be fitted on historical archive before encoding wind vectors.")
-        pu = (np.vstack([np.asarray(x, dtype=np.float32).ravel() for x in df["patch_u10"]]) - wind_stats.mean_u10) / wind_stats.std_u10
-        pv = (np.vstack([np.asarray(x, dtype=np.float32).ravel() for x in df["patch_v10"]]) - wind_stats.mean_v10) / wind_stats.std_v10
-        pt = (np.vstack([np.asarray(x, dtype=np.float32).ravel() for x in df["patch_t2m"]]) - wind_stats.mean_t2m) / wind_stats.std_t2m
-        return np.concatenate([pu, pv, pt], axis=1).astype(np.float32)
+    if var != "wind":
+        col = f"patch_{var}_9x9"
+        parts = []
+        for batch in pf.iter_batches(batch_size=65536, columns=[col]):
+            arr = np.vstack([
+                np.asarray(x, dtype=np.float32).ravel()[:81] if x is not None and len(x) >= 81 else np.zeros(81, dtype=np.float32)
+                for x in batch.to_pandas()[col]
+            ])
+            parts.append(np.where(np.isfinite(arr), arr, 0.0))
+        return np.vstack(parts).astype(np.float32), None
 
-    raise ValueError(f"Unsupported variable '{variable}'. Expected 't2m', 'msl', or 'wind'.")
+    if "joint_vec_wind_t2m_9x9" in schema:
+        b0 = next(pf.iter_batches(batch_size=1, columns=["joint_vec_wind_t2m_9x9"])).to_pandas()["joint_vec_wind_t2m_9x9"].iloc[0]
+        if b0 is not None and len(b0) == 243:
+            parts = []
+            for batch in pf.iter_batches(batch_size=65536, columns=["joint_vec_wind_t2m_9x9"]):
+                arr = np.vstack([
+                    np.asarray(x, dtype=np.float32).ravel()[:243] if x is not None and len(x) >= 243 else np.zeros(243, dtype=np.float32)
+                    for x in batch.to_pandas()["joint_vec_wind_t2m_9x9"]
+                ])
+                parts.append(np.where(np.isfinite(arr), arr, 0.0))
+            return np.vstack(parts).astype(np.float32), wind_norm_stats
+
+    cols = ["patch_u10_9x9", "patch_v10_9x9", "patch_t2m_9x9"]
+    raw_channels: dict[str, list[np.ndarray]] = {c: [] for c in cols}
+    for batch in pf.iter_batches(batch_size=65536, columns=cols):
+        bdf = batch.to_pandas()
+        for c in cols:
+            arr = np.vstack([
+                np.asarray(x, dtype=np.float32).ravel()[:81] if x is not None and len(x) >= 81 else np.zeros(81, dtype=np.float32)
+                for x in bdf[c]
+            ])
+            raw_channels[c].append(np.where(np.isfinite(arr), arr, 0.0))
+
+    stacked = {c: np.vstack(raw_channels[c]).astype(np.float32) for c in cols}
+    if wind_norm_stats is None:
+        wind_norm_stats = {}
+        for pfx, c in zip(("patch_u10", "patch_v10", "patch_t2m"), cols):
+            # §3.2 channel-wise statistics estimated strictly from the historical archive
+            center_3x3 = stacked[c].reshape(-1, 9, 9)[:, 3:6, 3:6]
+            mean = float(center_3x3.mean(dtype=np.float64))
+            std = float(center_3x3.std(dtype=np.float64))
+            wind_norm_stats[pfx] = (mean, std if abs(std) > 1e-6 else 1.0)
+
+    segs = []
+    for pfx, c in zip(("patch_u10", "patch_v10", "patch_t2m"), cols):
+        mean, std = wind_norm_stats[pfx]
+        segs.append(((stacked[c] - mean) / std).astype(np.float32))
+    return np.hstack(segs).astype(np.float32), wind_norm_stats
 
 
-class LocalAnalogRetriever:
-    """In-memory exact L2 analog retriever supporting warm-start and 4-tier cold-start."""
+def retrieve_candidates(
+    *,
+    df_q: pd.DataFrame,
+    vecs_q: np.ndarray,
+    df_h: pd.DataFrame,
+    vecs_h: np.ndarray,
+    h_msl_grad: np.ndarray,
+    var: str,
+    station_pools: dict[str, list[str]],
+    sid_to_idx: dict[str, int],
+    top_k: int = 80,
+    exclude_7d: bool = False,
+    backend: VectorBackend | None = None,
+) -> dict[str, np.ndarray]:
+    """Canonical Paper Eqs. 2-3 Top-K L2 retrieval over station-filtered archive pools.
 
-    def __init__(
-        self,
-        variable: str,
-        retrieval_cfg: RetrievalConfig,
-        tier_cfg: TierConfig,
-    ) -> None:
-        self.variable = variable
-        self.retrieval_cfg = retrieval_cfg
-        self.tier_cfg = tier_cfg
-        self.wind_stats: WindChannelStats | None = None
-        self._archive_df: pd.DataFrame | None = None
-        self._archive_vecs: np.ndarray | None = None
-        self._station_to_indices: dict[str, np.ndarray] = {}
-        self._archive_stations: list[str] = []
+    Uses pure L2 meteorological distance (no undocumented heuristic time/season pre-filters).
+    """
+    n = len(df_q)
+    dist = np.full((n, top_k), np.nan, dtype=np.float32)
+    nb_sid_idx = np.full((n, top_k), -1, dtype=np.int32)
+    nb_month = np.full((n, top_k), -1, dtype=np.int16)
+    nb_hour = np.full((n, top_k), -1, dtype=np.int16)
+    nb_doy = np.full((n, top_k), -1, dtype=np.int16)
+    nb_block = np.full((n, top_k), -1, dtype=np.int32)
+    nb_msl_gx = np.full((n, top_k), 0.0, dtype=np.float32)
+    nb_msl_gy = np.full((n, top_k), 0.0, dtype=np.float32)
+    nb_msl_gmag = np.full((n, top_k), 0.0, dtype=np.float32)
 
-    def index_archive(self, history_df: pd.DataFrame) -> None:
-        """Index historical archive records and freeze channel normalization statistics."""
-        df = history_df.reset_index(drop=True).copy()
-        df["station_id"] = df["station_id"].astype(str)
-        if "month" not in df.columns:
-            df["month"] = pd.to_datetime(df["valid_time"], utc=True).dt.month.astype(np.int32)
+    if var == "wind":
+        nb_obs_u = np.full((n, top_k), np.nan, dtype=np.float32)
+        nb_obs_v = np.full((n, top_k), np.nan, dtype=np.float32)
+        nb_pred_u = np.full((n, top_k), np.nan, dtype=np.float32)
+        nb_pred_v = np.full((n, top_k), np.nan, dtype=np.float32)
+        h_ou = df_h["obs_u10"].to_numpy(dtype=np.float32)
+        h_ov = df_h["obs_v10"].to_numpy(dtype=np.float32)
+        h_pu = df_h["pred_u10"].to_numpy(dtype=np.float32)
+        h_pv = df_h["pred_v10"].to_numpy(dtype=np.float32)
+        h_valid_all = np.isfinite(h_ou) & np.isfinite(h_ov) & np.isfinite(h_pu) & np.isfinite(h_pv)
+    else:
+        nb_obs = np.full((n, top_k), np.nan, dtype=np.float32)
+        nb_pred = np.full((n, top_k), np.nan, dtype=np.float32)
+        nb_bias = np.full((n, top_k), np.nan, dtype=np.float32)
+        h_o = df_h[f"obs_{var}"].to_numpy(dtype=np.float32)
+        h_p = df_h[f"pred_{var}"].to_numpy(dtype=np.float32)
+        h_b = h_o - h_p
+        h_valid_all = np.isfinite(h_o) & (h_o != 0) & np.isfinite(h_p)
 
-        if self.variable == "wind":
-            self.wind_stats = WindChannelStats.fit(df)
+    h_month = df_h["month"].to_numpy(dtype=np.int16)
+    h_sidx_all = np.array([sid_to_idx[s] for s in df_h["station_id"]], dtype=np.int32)
+    h_gx, h_gy, h_gmag = h_msl_grad[:, 0], h_msl_grad[:, 1], h_msl_grad[:, 2]
 
-        self._archive_vecs = extract_retrieval_vectors(df, self.variable, self.wind_stats)
-        self._archive_df = df
+    q_dt = pd.to_datetime(df_q["valid_time"], utc=True)
+    h_dt = pd.to_datetime(df_h["valid_time"], utc=True)
+    q_vt = (q_dt.astype("int64") // 10**9).to_numpy()
+    h_vt = (h_dt.astype("int64") // 10**9).to_numpy()
+    h_min_vt = int(h_vt.min())
+    h_block_all = ((h_vt - h_min_vt) // TWO_WEEKS_S).astype(np.int32)
+    h_doy = h_dt.dt.dayofyear.to_numpy(dtype=np.int16)
+    h_hour = h_dt.dt.hour.to_numpy(dtype=np.int16)
 
-        station_groups: dict[str, list[int]] = {}
-        for idx, sid in enumerate(df["station_id"].tolist()):
-            station_groups.setdefault(sid, []).append(idx)
-        self._station_to_indices = {sid: np.asarray(idxs, dtype=np.int64) for sid, idxs in station_groups.items()}
-        self._archive_stations = sorted(self._station_to_indices.keys())
+    if backend is None:
+        h_by_st: dict[str, np.ndarray] = {}
+        for sid, grp in df_h.groupby("station_id").groups.items():
+            idx = np.asarray(grp, dtype=np.int64)
+            h_by_st[str(sid)] = idx[h_valid_all[idx]]
+        backend = ExactNumpyBackend(vecs_h, h_vt, h_by_st)
 
-    @property
-    def archive_stations(self) -> list[str]:
-        return list(self._archive_stations)
+    exclude_window_s = SEVEN_DAYS_S if exclude_7d else 0
+    for qsid, grp in df_q.groupby("station_id").groups.items():
+        qi = np.asarray(grp, dtype=np.int64)
+        pool_sids = station_pools.get(str(qsid), [])
+        if not pool_sids:
+            continue
+        top_d, top_h = backend.search_station_pool(
+            vecs_q[qi], q_vt[qi], pool_sids, top_k=top_k, exclude_window_s=exclude_window_s
+        )
+        valid_d = np.isfinite(top_d) & (top_h >= 0)
+        safe_h = np.where(valid_d, top_h, 0)
 
-    def _gather_indices(self, station_ids: Iterable[str]) -> np.ndarray:
-        chunks = [self._station_to_indices[s] for s in station_ids if s in self._station_to_indices]
-        if not chunks:
-            return np.empty(0, dtype=np.int64)
-        return np.concatenate(chunks)
-
-    def retrieve(
-        self,
-        query_df: pd.DataFrame,
-        ontology: StationOntology,
-        *,
-        protocol: str = "cold_start",
-        max_tier: int = 4,
-        enable_hard_filter: bool = True,
-        enable_soft_ranking: bool = True,
-        enable_national_fallback: bool = True,
-        exclude_same_station: bool | None = None,
-        max_valid_time: pd.Timestamp | None = None,
-        top_k: int | None = None,
-    ) -> pd.DataFrame:
-        """Retrieve top-K historical analogs per query with full case traceability metadata."""
-        if self._archive_df is None or self._archive_vecs is None:
-            raise RuntimeError("Retriever must call index_archive(history_df) before retrieve().")
-
-        qdf = query_df.reset_index(drop=True).copy()
-        qdf["station_id"] = qdf["station_id"].astype(str)
-        if "month" not in qdf.columns:
-            qdf["month"] = pd.to_datetime(qdf["valid_time"], utc=True).dt.month.astype(np.int32)
-
-        q_vecs = extract_retrieval_vectors(qdf, self.variable, self.wind_stats)
-        k = int(top_k or self.retrieval_cfg.fetch_k)
-        arch = self._archive_df
-        arch_sids = arch["station_id"].to_numpy()
-        arch_times_arr = arch["valid_time"].to_numpy()
-        arch_months = arch["month"].to_numpy(dtype=np.int32)
-        arch_times_utc = pd.to_datetime(arch["valid_time"], utc=True) if max_valid_time is not None else None
-
-        q_months_all = qdf["month"].to_numpy(dtype=np.int32)
-        q_times_all = qdf["valid_time"].to_numpy()
-
-        if exclude_same_station is None:
-            exclude_same_station = protocol == "cold_start"
-
-        # Collect flat numpy arrays for fast vectorized DataFrame assembly
-        out_q_idx: list[np.ndarray] = []
-        out_arch_idx: list[np.ndarray] = []
-        out_tier: list[np.ndarray] = []
-        out_rank: list[np.ndarray] = []
-        out_l2: list[np.ndarray] = []
-        out_norm_l2: list[np.ndarray] = []
-        out_geo_dist: list[np.ndarray] = []
-        out_soft_geo: list[np.ndarray] = []
-
-        for sid, grp in qdf.groupby("station_id", sort=False):
-            q_indices = grp.index.to_numpy(dtype=np.int64)
-
-            if protocol == "warm_start":
-                cand_sids = [sid] if sid in self._station_to_indices else []
-                selected_tier = 0
-                dist_map = {sid: 0.0}
-                soft_map = {sid: 0.0}
-            elif protocol == "cold_start":
-                pool_res = ontology.select_tier_candidates(
-                    sid,
-                    self._archive_stations,
-                    self.tier_cfg,
-                    max_tier=max_tier,
-                    enable_hard_filter=enable_hard_filter,
-                    enable_soft_ranking=enable_soft_ranking,
-                    enable_national_fallback=enable_national_fallback,
-                    exclude_self=exclude_same_station,
-                )
-                cand_sids = pool_res.station_ids
-                selected_tier = pool_res.selected_tier
-                dist_map = pool_res.distances_km
-                soft_map = pool_res.soft_geo_distances
-            else:
-                raise ValueError(f"Unknown protocol '{protocol}'. Expected 'warm_start' or 'cold_start'.")
-
-            base_cand_idx = self._gather_indices(cand_sids)
-            if max_valid_time is not None and arch_times_utc is not None and len(base_cand_idx) > 0:
-                time_mask = (arch_times_utc.iloc[base_cand_idx] < max_valid_time).to_numpy()
-                base_cand_idx = base_cand_idx[time_mask]
-
-            if len(base_cand_idx) == 0:
-                continue
-
-            base_vecs = self._archive_vecs[base_cand_idx]
-            base_months = arch_months[base_cand_idx]
-            base_geo = np.array([dist_map.get(s, 0.0) for s in arch_sids[base_cand_idx]], dtype=np.float64)
-            base_soft = np.array([soft_map.get(s, 0.0) for s in arch_sids[base_cand_idx]], dtype=np.float64)
-
-            # Group queries at this station by month so L2 distances are computed via batched BLAS
-            q_m_station = q_months_all[q_indices]
-            for m_val in np.unique(q_m_station):
-                sub_q_indices = q_indices[q_m_station == m_val]
-                if self.retrieval_cfg.month_tolerance is not None:
-                    m_mask = _circular_month_diff(base_months, int(m_val)) <= self.retrieval_cfg.month_tolerance
-                    cand_idx = base_cand_idx[m_mask]
-                    cand_vecs = base_vecs[m_mask]
-                    cand_geo = base_geo[m_mask]
-                    cand_soft = base_soft[m_mask]
-                else:
-                    cand_idx = base_cand_idx
-                    cand_vecs = base_vecs
-                    cand_geo = base_geo
-                    cand_soft = base_soft
-
-                n_cand = len(cand_idx)
-                if n_cand == 0:
-                    continue
-
-                take = min(k, n_cand)
-                qv_batch = q_vecs[sub_q_indices].astype(np.float64)
-                cv_f64 = cand_vecs.astype(np.float64)
-                # Squared Euclidean distance matrix: ||q||^2 + ||c||^2 - 2 q c^T
-                q_sq = np.sum(qv_batch * qv_batch, axis=1, keepdims=True)
-                c_sq = np.sum(cv_f64 * cv_f64, axis=1, keepdims=True).T
-                sq_dists = np.maximum(q_sq + c_sq - 2.0 * (qv_batch @ cv_f64.T), 0.0)
-                dist_mat = np.sqrt(sq_dists)
-
-                for row_pos, qi in enumerate(sub_q_indices):
-                    d_row = dist_mat[row_pos]
-                    if take < n_cand:
-                        top_local = np.argpartition(d_row, take - 1)[:take]
-                        top_local = top_local[np.argsort(d_row[top_local])]
-                    else:
-                        top_local = np.argsort(d_row)
-
-                    top_d = d_row[top_local]
-                    d_min = float(top_d[0])
-                    d_span = float(top_d[-1] - d_min)
-                    norm_d = (top_d - d_min) / d_span if d_span > 1e-8 else np.zeros(take, dtype=np.float64)
-
-                    out_q_idx.append(np.full(take, int(qi), dtype=np.int64))
-                    out_arch_idx.append(cand_idx[top_local])
-                    out_tier.append(np.full(take, int(selected_tier), dtype=np.int32))
-                    out_rank.append(np.arange(take, dtype=np.int32))
-                    out_l2.append(top_d)
-                    out_norm_l2.append(norm_d)
-                    out_geo_dist.append(cand_geo[top_local])
-                    out_soft_geo.append(cand_soft[top_local])
-
-        if not out_q_idx:
-            return pd.DataFrame()
-
-        qi_cat = np.concatenate(out_q_idx)
-        ai_cat = np.concatenate(out_arch_idx)
-
-        data: dict[str, np.ndarray] = {
-            "query_idx": qi_cat,
-            "query_station_id": qdf["station_id"].to_numpy()[qi_cat],
-            "query_valid_time": q_times_all[qi_cat],
-            "query_month": q_months_all[qi_cat],
-            "tier": np.concatenate(out_tier),
-            "rank": np.concatenate(out_rank),
-            "nb_archive_idx": ai_cat,
-            "nb_station_id": arch_sids[ai_cat],
-            "nb_valid_time": arch_times_arr[ai_cat],
-            "nb_month": arch_months[ai_cat],
-            "l2_dist": np.concatenate(out_l2),
-            "norm_l2_dist": np.concatenate(out_norm_l2),
-            "geo_dist_km": np.concatenate(out_geo_dist),
-            "soft_geo_dist": np.concatenate(out_soft_geo),
-        }
-
-        if self.variable in {"t2m", "msl"}:
-            p_col = f"pred_{self.variable}"
-            o_col = f"obs_{self.variable}"
-            nb_obs = arch[o_col].to_numpy(dtype=np.float64)[ai_cat]
-            nb_pred = arch[p_col].to_numpy(dtype=np.float64)[ai_cat]
-            data["query_pred"] = qdf[p_col].to_numpy(dtype=np.float64)[qi_cat]
-            data["nb_obs"] = nb_obs
-            data["nb_pred"] = nb_pred
-            data["nb_residual"] = nb_obs - nb_pred
-            if o_col in qdf.columns:
-                data["query_obs"] = qdf[o_col].to_numpy(dtype=np.float64)[qi_cat]
+        dist[qi] = np.where(valid_d, top_d, np.nan).astype(np.float32)
+        nb_sid_idx[qi] = np.where(valid_d, h_sidx_all[safe_h], -1)
+        nb_month[qi] = np.where(valid_d, h_month[safe_h], -1)
+        nb_hour[qi] = np.where(valid_d, h_hour[safe_h], -1)
+        nb_doy[qi] = np.where(valid_d, h_doy[safe_h], -1)
+        nb_block[qi] = np.where(valid_d, h_block_all[safe_h], -1)
+        nb_msl_gx[qi] = np.where(valid_d, h_gx[safe_h], 0.0)
+        nb_msl_gy[qi] = np.where(valid_d, h_gy[safe_h], 0.0)
+        nb_msl_gmag[qi] = np.where(valid_d, h_gmag[safe_h], 0.0)
+        if var == "wind":
+            nb_obs_u[qi] = np.where(valid_d, h_ou[safe_h], np.nan)
+            nb_obs_v[qi] = np.where(valid_d, h_ov[safe_h], np.nan)
+            nb_pred_u[qi] = np.where(valid_d, h_pu[safe_h], np.nan)
+            nb_pred_v[qi] = np.where(valid_d, h_pv[safe_h], np.nan)
         else:
-            nb_ou = arch["obs_u10"].to_numpy(dtype=np.float64)[ai_cat]
-            nb_ov = arch["obs_v10"].to_numpy(dtype=np.float64)[ai_cat]
-            nb_pu = arch["pred_u10"].to_numpy(dtype=np.float64)[ai_cat]
-            nb_pv = arch["pred_v10"].to_numpy(dtype=np.float64)[ai_cat]
-            data["query_pred_u10"] = qdf["pred_u10"].to_numpy(dtype=np.float64)[qi_cat]
-            data["query_pred_v10"] = qdf["pred_v10"].to_numpy(dtype=np.float64)[qi_cat]
-            data["nb_obs_u10"] = nb_ou
-            data["nb_obs_v10"] = nb_ov
-            data["nb_pred_u10"] = nb_pu
-            data["nb_pred_v10"] = nb_pv
-            data["nb_residual_u10"] = nb_ou - nb_pu
-            data["nb_residual_v10"] = nb_ov - nb_pv
-            if "obs_u10" in qdf.columns and "obs_v10" in qdf.columns:
-                data["query_obs_u10"] = qdf["obs_u10"].to_numpy(dtype=np.float64)[qi_cat]
-                data["query_obs_v10"] = qdf["obs_v10"].to_numpy(dtype=np.float64)[qi_cat]
+            nb_obs[qi] = np.where(valid_d, h_o[safe_h], np.nan)
+            nb_pred[qi] = np.where(valid_d, h_p[safe_h], np.nan)
+            nb_bias[qi] = np.where(valid_d, h_b[safe_h], np.nan)
 
-        return pd.DataFrame(data)
+    payload: dict[str, np.ndarray] = {
+        "dist": dist, "nb_sid_idx": nb_sid_idx, "nb_month": nb_month,
+        "nb_hour": nb_hour, "nb_doy": nb_doy, "nb_block": nb_block,
+        "nb_msl_gx": nb_msl_gx, "nb_msl_gy": nb_msl_gy, "nb_msl_gmag": nb_msl_gmag,
+    }
+    if var == "wind":
+        payload.update(nb_obs_u=nb_obs_u, nb_obs_v=nb_obs_v, nb_pred_u=nb_pred_u, nb_pred_v=nb_pred_v)
+    else:
+        payload.update(nb_obs=nb_obs, nb_pred=nb_pred, nb_bias=nb_bias)
+    return payload

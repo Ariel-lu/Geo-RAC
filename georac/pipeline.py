@@ -1,312 +1,227 @@
-"""End-to-end Geo-RAC pipeline and Table 4 ablation ladder runner."""
-
+"""Paper §3.6: Physical two-stage fit/freeze -> blind evaluation pipeline."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+import gc
+import json
+import pickle
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
-from georac.config import GeoRACConfig, ScalarCorrectionParams
-from georac.corrector import (
-    apply_scalar_correction,
-    apply_wind_correction,
-    calibrate_scalar_params_on_archive,
-    select_neighbors,
-)
-from georac.metrics import compute_rmse, relative_improvement_pct
-from georac.ontology import StationOntology
-from georac.ranker import CandidateRanker, RankerFitReport, build_candidate_features
-from georac.retrieval import LocalAnalogRetriever
+from georac.correction import fit_scalar_eq5, fit_wind_eq69, predict_scalar_eq5, predict_wind_eq69
+from georac.ontology import build_station_arrays, load_terrain_ontology
+from georac.reranker import extract_patch_features, fit_ltr_5fold, load_msl_gradient, score_ltr_blind
+from georac.retrieval import TWO_WEEKS_S, build_four_tier_pools, extract_retrieval_vectors, retrieve_candidates
 
 
-@dataclass
-class PredictionOutput:
-    """Structured predictions plus case-level analog evidence for traceability."""
-
-    predictions: pd.DataFrame
-    selected_analogs: pd.DataFrame
-    metrics: dict[str, float]
+def _valid_candidate_mask(hits: dict[str, np.ndarray], var: str) -> np.ndarray:
+    if var == "wind":
+        return np.isfinite(hits["dist"]) & (hits["nb_sid_idx"] >= 0) & np.isfinite(hits["nb_obs_u"]) & np.isfinite(hits["nb_obs_v"])
+    return np.isfinite(hits["dist"]) & (hits["nb_sid_idx"] >= 0) & np.isfinite(hits["nb_bias"])
 
 
-class GeoRACPipeline:
-    """Unified Geo-RAC training and inference pipeline (zero test-set leakage).
-
-    All normalization statistics, ranking models, and correction parameters are
-    fitted exclusively on the historical archive and frozen prior to inference.
-    """
-
-    def __init__(self, variable: str, config: GeoRACConfig | None = None) -> None:
-        if variable not in {"t2m", "msl", "wind"}:
-            raise ValueError(f"Unsupported variable '{variable}'. Expected 't2m', 'msl', or 'wind'.")
-        self.variable = variable
-        self.config = config or GeoRACConfig()
-        self.retriever = LocalAnalogRetriever(variable, self.config.retrieval, self.config.tiers)
-        self.ranker = CandidateRanker(variable, self.config.ranker)
-        self.ontology: StationOntology | None = None
-        self.scalar_params: ScalarCorrectionParams = self.config.scalar_params.get(
-            variable, ScalarCorrectionParams(alpha=1.0, beta=0.0)
-        )
-        self.fit_report: RankerFitReport | None = None
-        self._is_fitted = False
-
-    def fit(
-        self,
-        history_df: pd.DataFrame,
-        ontology: StationOntology,
-        *,
-        protocol: str = "cold_start",
-        calibrate_scalar_on_archive: bool = False,
-        max_train_queries: int | None = None,
-        max_tier: int = 4,
-        enable_hard_filter: bool = True,
-        enable_soft_ranking: bool = True,
-        enable_national_fallback: bool = True,
-    ) -> RankerFitReport | None:
-        """Index historical archive, fit ontology normalization, and train frozen ranker.
-
-        - In `cold_start`, archive queries retrieve cross-station analogs (`station_id != query`).
-        - In `warm_start`, archive is split chronologically in half; the later half queries the
-          strictly earlier half at the same station so no future leakage occurs.
-        """
-        hist = history_df.reset_index(drop=True).copy()
-        hist["station_id"] = hist["station_id"].astype(str)
-        hist["valid_time"] = pd.to_datetime(hist["valid_time"], utc=True)
-
-        self.ontology = ontology
-        self.ontology.fit_archive_normalization(hist["station_id"].unique())
-        self.retriever.index_archive(hist)
-
-        if not self.config.ranker.enabled:
-            self._is_fitted = True
-            return None
-
-        rng = np.random.default_rng(self.config.ranker.random_state)
-        if protocol == "warm_start":
-            split_time = hist["valid_time"].quantile(0.5)
-            train_queries = hist.loc[hist["valid_time"] >= split_time].reset_index(drop=True)
-            max_valid_time = split_time
-            exclude_self = False
-        elif protocol == "cold_start":
-            train_queries = hist
-            max_valid_time = None
-            exclude_self = True
-        else:
-            raise ValueError(f"Unknown protocol '{protocol}'.")
-
-        if max_train_queries is not None and len(train_queries) > max_train_queries:
-            sample_idx = np.sort(rng.choice(len(train_queries), size=max_train_queries, replace=False))
-            train_queries = train_queries.iloc[sample_idx].reset_index(drop=True)
-
-        train_pool = self.retriever.retrieve(
-            train_queries,
-            self.ontology,
-            protocol=protocol,
-            max_tier=max_tier,
-            enable_hard_filter=enable_hard_filter,
-            enable_soft_ranking=enable_soft_ranking,
-            enable_national_fallback=enable_national_fallback,
-            exclude_same_station=exclude_self,
-            max_valid_time=max_valid_time,
-        )
-        train_feats = build_candidate_features(train_pool, self.ontology, self.variable)
-        self.fit_report = self.ranker.fit(train_feats)
-
-        # Optional archive-only H3-B calibration (never touches evaluation queries)
-        if calibrate_scalar_on_archive and self.variable in {"t2m", "msl"} and not train_feats.empty:
-            train_feats["score"] = self.ranker.score(train_feats, mode="ltr")
-            sel = select_neighbors(train_feats, self.config.selection)
-            mean_res = np.full(len(train_queries), np.nan, dtype=np.float64)
-            for qi, grp in sel.groupby("query_idx", sort=False):
-                mean_res[int(qi)] = float(grp["nb_residual"].mean())
-            self.scalar_params = calibrate_scalar_params_on_archive(
-                train_queries[f"obs_{self.variable}"].to_numpy(dtype=np.float64),
-                train_queries[f"pred_{self.variable}"].to_numpy(dtype=np.float64),
-                mean_res,
-            )
-
-        self._is_fitted = True
-        return self.fit_report
-
-    def predict(
-        self,
-        query_df: pd.DataFrame,
-        *,
-        protocol: str = "cold_start",
-        score_mode: str | None = None,
-        max_tier: int = 4,
-        enable_hard_filter: bool = True,
-        enable_soft_ranking: bool = True,
-        enable_national_fallback: bool = True,
-        adaptive_selection: bool | None = None,
-    ) -> PredictionOutput:
-        """Run retrieval, reranking, adaptive selection, and variable-specific correction."""
-        if not self._is_fitted or self.ontology is None:
-            raise RuntimeError("Pipeline must call fit() before predict().")
-
-        qdf = query_df.reset_index(drop=True).copy()
-        qdf["station_id"] = qdf["station_id"].astype(str)
-
-        pool = self.retriever.retrieve(
-            qdf,
-            self.ontology,
-            protocol=protocol,
-            max_tier=max_tier,
-            enable_hard_filter=enable_hard_filter,
-            enable_soft_ranking=enable_soft_ranking,
-            enable_national_fallback=enable_national_fallback,
-            exclude_same_station=(protocol == "cold_start"),
-        )
-        feats = build_candidate_features(pool, self.ontology, self.variable)
-
-        effective_mode = score_mode or ("ltr" if self.config.ranker.enabled else "distance")
-        if not feats.empty:
-            feats["score"] = self.ranker.score(
-                feats,
-                mode=effective_mode,
-                soft_lambda=self.config.tiers.soft_ranking_lambda,
-            )
-
-        sel_cfg = self.config.selection
-        if adaptive_selection is not None:
-            sel_cfg = replace(sel_cfg, adaptive=adaptive_selection)
-        selected = select_neighbors(feats, sel_cfg)
-
-        out = pd.DataFrame(
-            {
-                "query_idx": np.arange(len(qdf), dtype=np.int64),
-                "station_id": qdf["station_id"].to_numpy(),
-                "valid_time": qdf["valid_time"].to_numpy(),
-            }
-        )
-        metrics: dict[str, float] = {}
-
-        if self.variable in {"t2m", "msl"}:
-            corrected, n_sel = apply_scalar_correction(qdf, selected, self.variable, self.scalar_params, sel_cfg)
-            out[f"pred_{self.variable}"] = qdf[f"pred_{self.variable}"].to_numpy(dtype=np.float64)
-            out[f"corr_{self.variable}"] = corrected
-            out["n_neighbors"] = n_sel
-            if f"obs_{self.variable}" in qdf.columns:
-                obs = qdf[f"obs_{self.variable}"].to_numpy(dtype=np.float64)
-                out[f"obs_{self.variable}"] = obs
-                base_rmse = compute_rmse(obs, out[f"pred_{self.variable}"].to_numpy())
-                corr_rmse = compute_rmse(obs, corrected)
-                metrics = {
-                    f"{self.variable}_baseline_rmse": base_rmse,
-                    f"{self.variable}_georac_rmse": corr_rmse,
-                    f"{self.variable}_improve_pct": relative_improvement_pct(base_rmse, corr_rmse),
-                }
-        else:
-            u_cor, v_cor, n_sel = apply_wind_correction(qdf, selected, self.config.wind_params, sel_cfg)
-            out["pred_u10"] = qdf["pred_u10"].to_numpy(dtype=np.float64)
-            out["pred_v10"] = qdf["pred_v10"].to_numpy(dtype=np.float64)
-            out["corr_u10"] = u_cor
-            out["corr_v10"] = v_cor
-            out["n_neighbors"] = n_sel
-            if "obs_u10" in qdf.columns and "obs_v10" in qdf.columns:
-                obs_u = qdf["obs_u10"].to_numpy(dtype=np.float64)
-                obs_v = qdf["obs_v10"].to_numpy(dtype=np.float64)
-                out["obs_u10"] = obs_u
-                out["obs_v10"] = obs_v
-                u_base = compute_rmse(obs_u, out["pred_u10"].to_numpy())
-                u_corr = compute_rmse(obs_u, u_cor)
-                v_base = compute_rmse(obs_v, out["pred_v10"].to_numpy())
-                v_corr = compute_rmse(obs_v, v_cor)
-                metrics = {
-                    "u10_baseline_rmse": u_base,
-                    "u10_georac_rmse": u_corr,
-                    "u10_improve_pct": relative_improvement_pct(u_base, u_corr),
-                    "v10_baseline_rmse": v_base,
-                    "v10_georac_rmse": v_corr,
-                    "v10_improve_pct": relative_improvement_pct(v_base, v_corr),
-                }
-
-        return PredictionOutput(predictions=out, selected_analogs=selected, metrics=metrics)
+def _extract_fallback_coords(*dfs: pd.DataFrame) -> dict[str, tuple[float, float]]:
+    coords: dict[str, tuple[float, float]] = {}
+    for df in dfs:
+        if "station_lat" in df.columns and "station_lon" in df.columns:
+            for r in df.drop_duplicates("station_id")[["station_id", "station_lat", "station_lon"]].itertuples(index=False):
+                coords[str(r.station_id)] = (float(r.station_lat), float(r.station_lon))
+    return coords
 
 
-ABLATION_LAYERS: list[dict[str, Any]] = [
-    {"id": "L1", "name": "Cross-AnEn (flat)", "max_tier": 0, "hard": False, "soft": False, "fallback": False, "score": "distance", "adaptive": False},
-    {"id": "L2", "name": "+ Hard ontology", "max_tier": 2, "hard": True, "soft": False, "fallback": False, "score": "distance", "adaptive": False},
-    {"id": "L3", "name": "+ Soft ontology ranking", "max_tier": 3, "hard": True, "soft": True, "fallback": False, "score": "soft_geo", "adaptive": False},
-    {"id": "L4", "name": "+ National fallback", "max_tier": 4, "hard": True, "soft": True, "fallback": True, "score": "soft_geo", "adaptive": False},
-    {"id": "L5", "name": "+ Geographic reranking", "max_tier": 4, "hard": True, "soft": True, "fallback": True, "score": "geo_blend", "adaptive": False},
-    {"id": "L6", "name": "+ LTR ranker (fixed K)", "max_tier": 4, "hard": True, "soft": True, "fallback": True, "score": "ltr", "adaptive": False},
-    {"id": "L7", "name": "Full Geo-RAC (adaptive K)", "max_tier": 4, "hard": True, "soft": True, "fallback": True, "score": "ltr", "adaptive": True},
-]
-
-
-def run_ablation_ladder(
-    variable: str,
-    history_df: pd.DataFrame,
-    test_df: pd.DataFrame,
-    ontology: StationOntology,
-    config: GeoRACConfig | None = None,
+def stage_fit(
     *,
-    calibrate_scalar_on_archive: bool = False,
-) -> pd.DataFrame:
-    """Run the L0-L7 cold-start component ablation ladder (Table 4)."""
-    pipe = GeoRACPipeline(variable=variable, config=config)
-    pipe.fit(
-        history_df,
-        ontology,
-        protocol="cold_start",
-        calibrate_scalar_on_archive=calibrate_scalar_on_archive,
+    hist_parquet: Path,
+    ontology_path: Path,
+    model_dir: Path,
+    split: str,
+    var: str,
+    msl_hist_parquet: Path | None = None,
+    top_k: int = 80,
+    rel_margin: float = 1.0,
+    max_k: int = 25,
+    n_estimators: int = 200,
+    learning_rate: float = 0.05,
+    max_train_queries: int = 80000,
+    n_jobs: int = 4,
+) -> Path:
+    """FIT STAGE: Uses ONLY historical archive data; freezes all models & parameters to `model_dir`."""
+    is_warm = (split == "warm")
+    ont_table = load_terrain_ontology(ontology_path)
+
+    tr_cols = (
+        ["station_id", "station_lat", "station_lon", "valid_time", "month", "obs_u10", "obs_v10", "pred_u10", "pred_v10"]
+        if var == "wind"
+        else ["station_id", "station_lat", "station_lon", "valid_time", "month", f"obs_{var}", f"pred_{var}"]
+    )
+    avail = set(pq.read_schema(hist_parquet).names)
+    df_tr = pd.read_parquet(hist_parquet, columns=[c for c in tr_cols if c in avail])
+    df_tr["station_id"] = df_tr["station_id"].astype(str)
+
+    h_sids = sorted(df_tr["station_id"].unique())
+    sid_to_idx = {s: i for i, s in enumerate(h_sids)}
+    st_arr = build_station_arrays(h_sids, ont_table, _extract_fallback_coords(df_tr))
+
+    vecs_tr, wind_norm_stats = extract_retrieval_vectors(hist_parquet, var)
+    pp_tr = extract_patch_features(hist_parquet, var)
+    msl_g_tr = load_msl_gradient(df_tr, msl_hist_parquet)
+
+    tier_counts = None
+    if is_warm:
+        pools_tr = {s: [s] for s in h_sids}
+    else:
+        pools_tr, tier_counts = build_four_tier_pools(h_sids, h_sids, sid_to_idx, st_arr, exclude_self=True)
+
+    hits_tr = retrieve_candidates(
+        df_q=df_tr, vecs_q=vecs_tr, df_h=df_tr, vecs_h=vecs_tr, h_msl_grad=msl_g_tr,
+        var=var, station_pools=pools_tr, sid_to_idx=sid_to_idx, top_k=top_k, exclude_7d=is_warm,
+    )
+    if not is_warm:
+        q_sidx_tr = np.array([sid_to_idx[s] for s in df_tr["station_id"]], dtype=np.int32)
+        assert not (hits_tr["nb_sid_idx"] == q_sidx_tr[:, None]).any(), "Cold-start self-station hit detected!"
+
+    valid_tr = _valid_candidate_mask(hits_tr, var)
+    if is_warm:
+        vt_tr = (pd.to_datetime(df_tr["valid_time"], utc=True).astype("int64") // 10**9).to_numpy()
+        q_groups_int = ((vt_tr - int(vt_tr.min())) // TWO_WEEKS_S).astype(np.int32)
+        nb_groups_2d = hits_tr["nb_block"].astype(np.int32)
+    else:
+        q_groups_int = np.array([sid_to_idx[s] for s in df_tr["station_id"]], dtype=np.int32)
+        nb_groups_2d = hits_tr["nb_sid_idx"].astype(np.int32)
+
+    oof_2d, models = fit_ltr_5fold(
+        df_tr, hits_tr, valid_tr, pp_tr, msl_g_tr, q_groups_int, nb_groups_2d,
+        var, sid_to_idx, st_arr,
+        n_estimators=n_estimators, learning_rate=learning_rate,
+        max_train_queries=max_train_queries, n_jobs=n_jobs,
     )
 
-    rows: list[dict[str, Any]] = []
-    # L0: Bilinear baseline
-    if variable in {"t2m", "msl"}:
-        l0_rmse = compute_rmse(test_df[f"obs_{variable}"].to_numpy(), test_df[f"pred_{variable}"].to_numpy())
-        rows.append({"layer": "L0", "variant": "Bilinear", "rmse": l0_rmse, "improve_pct": 0.0, "avg_neighbors": 0.0})
+    if var != "wind":
+        stage3 = fit_scalar_eq5(df_tr=df_tr, hits_tr=hits_tr, oof_2d=oof_2d, var=var, rel_margin=rel_margin, max_k=max_k)
     else:
-        u0 = compute_rmse(test_df["obs_u10"].to_numpy(), test_df["pred_u10"].to_numpy())
-        v0 = compute_rmse(test_df["obs_v10"].to_numpy(), test_df["pred_v10"].to_numpy())
-        rows.append(
-            {
-                "layer": "L0",
-                "variant": "Bilinear",
-                "u10_rmse": u0,
-                "u10_improve_pct": 0.0,
-                "v10_rmse": v0,
-                "v10_improve_pct": 0.0,
-                "avg_neighbors": 0.0,
-            }
+        stage3 = fit_wind_eq69(df_tr=df_tr, hits_tr=hits_tr, oof_2d=oof_2d, rel_margin=rel_margin, max_k=max_k)
+
+    stage3["top_k"] = int(top_k)
+    if wind_norm_stats is not None:
+        stage3["wind_norm_stats"] = {k: [float(v[0]), float(v[1])] for k, v in wind_norm_stats.items()}
+    if tier_counts is not None:
+        stage3["train_tier_station_counts"] = tier_counts
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    with open(model_dir / "ltr_models.pkl", "wb") as f:
+        pickle.dump(models, f)
+    (model_dir / "frozen_params.json").write_text(json.dumps(stage3, indent=2), encoding="utf-8")
+    del df_tr, vecs_tr, hits_tr, oof_2d, models
+    gc.collect()
+    return model_dir
+
+
+def stage_eval(
+    *,
+    hist_parquet: Path,
+    test_parquet: Path,
+    ontology_path: Path,
+    model_dir: Path,
+    split: str,
+    var: str,
+    msl_hist_parquet: Path | None = None,
+    msl_test_parquet: Path | None = None,
+) -> dict[str, Any]:
+    """EVAL STAGE: Loads frozen artifacts -> blind prediction -> reads test obs only for final RMSE."""
+    is_warm = (split == "warm")
+    with open(model_dir / "ltr_models.pkl", "rb") as f:
+        models = pickle.load(f)
+    stage3: dict[str, Any] = json.loads((model_dir / "frozen_params.json").read_text(encoding="utf-8"))
+    top_k = int(stage3.get("top_k", 80))
+    wind_norm_stats = (
+        {k: (float(v[0]), float(v[1])) for k, v in stage3["wind_norm_stats"].items()}
+        if "wind_norm_stats" in stage3
+        else None
+    )
+
+    ont_table = load_terrain_ontology(ontology_path)
+    tr_cols = (
+        ["station_id", "station_lat", "station_lon", "valid_time", "month", "obs_u10", "obs_v10", "pred_u10", "pred_v10"]
+        if var == "wind"
+        else ["station_id", "station_lat", "station_lon", "valid_time", "month", f"obs_{var}", f"pred_{var}"]
+    )
+    te_blind_cols = (
+        ["station_id", "station_lat", "station_lon", "valid_time", "month", "pred_u10", "pred_v10"]
+        if var == "wind"
+        else ["station_id", "station_lat", "station_lon", "valid_time", "month", f"pred_{var}"]
+    )
+    df_tr = pd.read_parquet(hist_parquet, columns=[c for c in tr_cols if c in set(pq.read_schema(hist_parquet).names)])
+    df_te_blind = pd.read_parquet(test_parquet, columns=[c for c in te_blind_cols if c in set(pq.read_schema(test_parquet).names)])
+    df_tr["station_id"] = df_tr["station_id"].astype(str)
+    df_te_blind["station_id"] = df_te_blind["station_id"].astype(str)
+
+    if not is_warm:
+        assert set(df_tr["station_id"].unique()).isdisjoint(set(df_te_blind["station_id"].unique())), (
+            "Cold-start evaluation requires train and test station sets to be strictly disjoint!"
         )
 
-    for spec in ABLATION_LAYERS:
-        res = pipe.predict(
-            test_df,
-            protocol="cold_start",
-            score_mode=spec["score"],
-            max_tier=spec["max_tier"],
-            enable_hard_filter=spec["hard"],
-            enable_soft_ranking=spec["soft"],
-            enable_national_fallback=spec["fallback"],
-            adaptive_selection=spec["adaptive"],
-        )
-        avg_k = float(res.predictions["n_neighbors"].mean())
-        if variable in {"t2m", "msl"}:
-            rows.append(
-                {
-                    "layer": spec["id"],
-                    "variant": spec["name"],
-                    "rmse": res.metrics[f"{variable}_georac_rmse"],
-                    "improve_pct": res.metrics[f"{variable}_improve_pct"],
-                    "avg_neighbors": avg_k,
-                }
-            )
-        else:
-            rows.append(
-                {
-                    "layer": spec["id"],
-                    "variant": spec["name"],
-                    "u10_rmse": res.metrics["u10_georac_rmse"],
-                    "u10_improve_pct": res.metrics["u10_improve_pct"],
-                    "v10_rmse": res.metrics["v10_georac_rmse"],
-                    "v10_improve_pct": res.metrics["v10_improve_pct"],
-                    "avg_neighbors": avg_k,
-                }
-            )
+    all_sids = sorted(set(df_tr["station_id"].unique()) | set(df_te_blind["station_id"].unique()))
+    sid_to_idx = {s: i for i, s in enumerate(all_sids)}
+    st_arr = build_station_arrays(all_sids, ont_table, _extract_fallback_coords(df_tr, df_te_blind))
 
-    return pd.DataFrame(rows)
+    vecs_tr, _ = extract_retrieval_vectors(hist_parquet, var, wind_norm_stats=wind_norm_stats)
+    vecs_te, _ = extract_retrieval_vectors(test_parquet, var, wind_norm_stats=wind_norm_stats)
+    pp_te = extract_patch_features(test_parquet, var)
+    msl_g_tr = load_msl_gradient(df_tr, msl_hist_parquet)
+    msl_g_te = load_msl_gradient(df_te_blind, msl_test_parquet)
+
+    test_tier_counts = None
+    if is_warm:
+        pools_te = {s: [s] for s in df_te_blind["station_id"].unique()}
+    else:
+        h_sids = sorted(df_tr["station_id"].unique())
+        pools_te, test_tier_counts = build_four_tier_pools(
+            sorted(df_te_blind["station_id"].unique()), h_sids, sid_to_idx, st_arr, exclude_self=False
+        )
+
+    hits_te = retrieve_candidates(
+        df_q=df_te_blind, vecs_q=vecs_te, df_h=df_tr, vecs_h=vecs_tr, h_msl_grad=msl_g_tr,
+        var=var, station_pools=pools_te, sid_to_idx=sid_to_idx, top_k=top_k, exclude_7d=False,
+    )
+    valid_te = _valid_candidate_mask(hits_te, var)
+    test_2d = score_ltr_blind(models, df_te_blind, hits_te, valid_te, pp_te, msl_g_te, var, sid_to_idx, st_arr)
+
+    if var != "wind":
+        preds = predict_scalar_eq5(stage3_params=stage3, df_te_blind=df_te_blind, hits_te=hits_te, test_2d=test_2d, var=var)
+        y_te = pd.read_parquet(test_parquet, columns=[f"obs_{var}"])[f"obs_{var}"].to_numpy(dtype=np.float64)
+        base_rmse = float(np.sqrt(np.mean((y_te - preds["base"]) ** 2)))
+        cor_rmse = float(np.sqrt(np.mean((y_te - preds["pred"]) ** 2)))
+        result: dict[str, Any] = {
+            "baseline_rmse": base_rmse,
+            "georac_rmse": cor_rmse,
+            "improve_pct": (cor_rmse - base_rmse) / base_rmse * 100.0,
+            "active_frac": float(preds["active"].mean()),
+            "n_samples": int(len(y_te)),
+            "frozen_params": {k: v for k, v in stage3.items() if k != "wind_norm_stats"},
+        }
+    else:
+        preds = predict_wind_eq69(stage3_params=stage3, df_te_blind=df_te_blind, hits_te=hits_te, test_2d=test_2d)
+        obs_df = pd.read_parquet(test_parquet, columns=["obs_u10", "obs_v10"])
+        ou_te, ov_te = obs_df["obs_u10"].to_numpy(dtype=np.float64), obs_df["obs_v10"].to_numpy(dtype=np.float64)
+        bu, bv = float(np.sqrt(np.mean((ou_te - preds["base_u"]) ** 2))), float(np.sqrt(np.mean((ov_te - preds["base_v"]) ** 2)))
+        ru, rv = float(np.sqrt(np.mean((ou_te - preds["pred_u"]) ** 2))), float(np.sqrt(np.mean((ov_te - preds["pred_v"]) ** 2)))
+        result = {
+            "baseline_u10_rmse": bu,
+            "baseline_v10_rmse": bv,
+            "georac_u10_rmse": ru,
+            "georac_v10_rmse": rv,
+            "u10_improve_pct": (ru - bu) / bu * 100.0,
+            "v10_improve_pct": (rv - bv) / bv * 100.0,
+            "active_frac": float(preds["active"].mean()),
+            "n_samples": int(len(ou_te)),
+            "frozen_params": {k: v for k, v in stage3.items() if k != "wind_norm_stats"},
+        }
+
+    if test_tier_counts is not None:
+        result["test_tier_station_counts"] = test_tier_counts
+    del df_tr, df_te_blind, vecs_tr, vecs_te, hits_te, test_2d
+    gc.collect()
+    return result

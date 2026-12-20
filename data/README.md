@@ -1,61 +1,98 @@
-# Data Provenance and Input Schema
+# Data Preparation & Schema Specification
 
-## Station Identifier Lists
+In accordance with the **Data Provenance** statement in Section 5 of our KDD 2027 paper, this repository does **not** redistribute restricted meteorological observation datasets. Instead, this document specifies the public upstream data sources and the exact Parquet / JSON schemas expected by `georac`.
 
-In accordance with Section 5 (*Ethical Considerations*) of the paper, this directory provides the station identifier lists used in the evaluation for community auditing:
-
-- `stations/stations_266.txt`: 266 WMO 5-digit station IDs comprising the 2025 historical archive (sourced from the public [NOAA Integrated Surface Database (ISD)](https://www.ncei.noaa.gov/products/land-based-station/integrated-surface-database)) and the warm-start evaluation set.
-- `stations/stations_1900.txt`: 1,900 disjoint WMO/CMA 5-digit station IDs comprising the unseen zero-shot cold-start evaluation set.
-
-Only standard 5-digit station identifiers are redistributed here. Surface evaluation observations from NMIC/CMA are not redistributed.
-
----
-
-## Expected Parquet Schema (Aligned Archive / Evaluation Files)
-
-Both `--history` and `--test` inputs passed to `scripts/evaluate.py` are station-level Parquet tables with one row per `(station_id, valid_time)` pair:
-
-| Column | Type | Description |
-| :--- | :--- | :--- |
-| `station_id` | `str` | Station identifier matching the ontology table |
-| `valid_time` | `datetime64[ns, UTC]` | Valid timestamp in UTC |
-| `month` | `int` (optional) | Calendar month `1..12` (auto-derived from `valid_time` if omitted) |
-| `pred_t2m`, `obs_t2m` | `float` | Bilinearly interpolated forecast and observation for 2 m temperature (K) |
-| `patch_t2m` | `list[float]` (len 81) | Flattened $9 \times 9$ local forecast patch around the station |
-| `pred_msl`, `obs_msl` | `float` | Bilinearly interpolated forecast and observation for mean sea-level pressure (Pa) |
-| `patch_msl` | `list[float]` (len 81) | Flattened $9 \times 9$ local forecast patch around the station |
-| `pred_u10`, `pred_v10`, `obs_u10`, `obs_v10` | `float` | 10 m zonal/meridional wind components ($\text{m}\,\text{s}^{-1}$) |
-| `patch_u10`, `patch_v10`, `patch_t2m` | `list[float]` (len 81 each) | Local $9 \times 9$ patches used to construct the 243-dim wind retrieval vector |
-
-For inference-only runs, `obs_*` columns may be omitted in `--test`.
-
----
-
-## Expected Station Ontology JSON Schema (Eq. 1)
-
-`--ontology` accepts a JSON list of station records (or a JSON object keyed by `station_id`) containing the 15-dimensional station terrain descriptor $\mathbf{g}_s$:
-
-```json
-[
-  {
-    "station_id": "50136",
-    "lat": 52.97,
-    "lon": 122.52,
-    "elev": 438.5,
-    "rix500m": 0.08,
-    "rix5km": 0.11,
-    "rix10km": 0.12,
-    "tpi5km": -5.2,
-    "z0": 0.18,
-    "sigma_slope": 3.4,
-    "f_water": 0.02,
-    "sigma_h": 28.5,
-    "sigma_elev": 31.0,
-    "tau_sfc": 2,
-    "tau_ter": 1,
-    "f_high": 0
-  }
-]
+For immediate end-to-end verification without external downloads, run:
+```bash
+python examples/synthetic_demo.py
 ```
 
-Run `python scripts/generate_synthetic_data.py` to generate valid synthetic Parquet and ontology JSON files matching this exact schema.
+---
+
+## 1. Public Upstream Data Sources
+
+| Component | Source | Access / License |
+| :--- | :--- | :--- |
+| **Historical Surface Observations (2025)** | NOAA Integrated Surface Database (ISD) | Public open data ([NOAA NCEI ISD](https://www.ncei.noaa.gov/products/land-based-station/integrated-surface-database)) |
+| **ECMWF HRES Analysis Fields** | ECMWF High-Resolution Analysis (`0.25°`, `00/06/12/18 UTC`) | ECMWF Open Data / Archive |
+| **FengWu AI Weather Forecasts** | FengWu v1 (6 h lead time, ERA5-initialized) | Open-weights AI NWP model |
+| **Terrain & Elevation Descriptors** | Open DEM / Land-cover rasters (e.g., Copernicus DEM / ESA WorldCover) | Open public geospatial rasters |
+| **2026 Held-Out Observations** | China Meteorological Administration (CMA / NMIC) | Restricted operational observations (not redistributed) |
+
+---
+
+## 2. Expected Directory Layout
+
+```text
+<DATA_ROOT>/
+├── ontology/
+│   └── station_ontology.json
+└── <source>/                     # e.g., hres or fengwu
+    ├── history/
+    │   ├── history_t2m_direct.parquet
+    │   ├── history_msl_direct.parquet
+    │   └── history_wind_direct.parquet
+    └── test/
+        ├── warm/
+        │   ├── test_t2m_direct.parquet
+        │   ├── test_msl_direct.parquet
+        │   └── test_wind_direct.parquet
+        └── cold/
+            ├── test_t2m_coldstart.parquet
+            ├── test_msl_coldstart.parquet
+            └── test_wind_coldstart.parquet
+```
+
+---
+
+## 3. Parquet File Schemas
+
+### Scalar Files (`t2m`, `msl`)
+| Column | Type | Description |
+| :--- | :--- | :--- |
+| `station_id` | `string` | Unique station identifier |
+| `station_lat` / `station_lon` | `float32` | Station latitude / longitude (degrees) |
+| `valid_time` | `timestamp[utc]` | Forecast valid timestamp |
+| `month` | `int16` | Calendar month (`1..12`) |
+| `pred_<var>` | `float32` | Bilinearly interpolated upstream forecast (`K` for T2M, `Pa` for MSL) |
+| `obs_<var>` | `float32` | Quality-controlled station observation (read ONLY during fit or final evaluation) |
+| `patch_<var>_9x9` | `list<float32>[81]` | Flattened $9 \times 9$ local forecast patch centered on the station |
+
+### Wind Files (`wind`)
+| Column | Type | Description |
+| :--- | :--- | :--- |
+| `station_id`, `station_lat`, `station_lon`, `valid_time`, `month` | — | Same as scalar files |
+| `pred_u10`, `pred_v10` | `float32` | Bilinearly interpolated 10 m wind components ($\mathrm{m\,s^{-1}}$) |
+| `obs_u10`, `obs_v10` | `float32` | Observed 10 m wind components ($\mathrm{m\,s^{-1}}$) |
+| `patch_u10_9x9`, `patch_v10_9x9`, `patch_t2m_9x9` | `list<float32>[81]` | Flattened $9 \times 9$ local forecast patches (normalized from archive statistics into 243-dim vector per §3.2) |
+
+---
+
+## 4. Station Terrain Ontology JSON (`station_ontology.json`, Paper Eq. 1)
+
+```json
+{
+  "stations": {
+    "54511": {
+      "station_id": "54511",
+      "lat": 39.80,
+      "lon": 116.47,
+      "elev_m": 31.3,
+      "rix_500m": 0.02,
+      "rix_5km": 0.03,
+      "rix_10km": 0.04,
+      "tpi_5km": -2.1,
+      "z0": 0.45,
+      "slope_std": 0.8,
+      "water_frac": 0.02,
+      "sigma_h": 6.4,
+      "elev_std": 6.4,
+      "aspect_deg": 135.0,
+      "terrain_type": "plain",
+      "surface_type": "urban",
+      "urban_level": "high",
+      "is_highland": false
+    }
+  }
+}
+```
