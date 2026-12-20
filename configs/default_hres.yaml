@@ -1,4 +1,4 @@
-# Canonical Paper-Verbatim Configuration — ECMWF HRES Analysis Fields
+# Representative Default Configuration — ECMWF HRES Analysis Fields
 source: hres
 splits:
   - warm

@@ -38,8 +38,16 @@ def main() -> int:
     variables = [v.strip() for v in (args.variables or ",".join(cfg.get("variables", ["t2m", "msl", "wind"]))).split(",") if v.strip()]
 
     ret_cfg = cfg.get("retrieval", {})
+    hard_cfg = ret_cfg.get("hard_filter", {})
     ltr_cfg = cfg.get("reranker", {})
     cor_cfg = cfg.get("correction", {})
+
+    backend_name = str(ret_cfg.get("backend", "numpy")).lower()
+    if backend_name != "numpy":
+        raise NotImplementedError(
+            f"CLI currently executes with the default 'numpy' backend (got '{backend_name}'). "
+            "For Milvus HNSW retrieval, instantiate `georac.backends.MilvusBackend` and pass it to `retrieve_candidates(..., backend=...)`."
+        )
 
     ontology_path = args.ontology or (args.data_root / "ontology" / "station_ontology.json")
     results: dict[str, Any] = json.loads(args.output_json.read_text(encoding="utf-8")) if args.output_json.is_file() else {}
@@ -65,10 +73,19 @@ def main() -> int:
                     var=var,
                     msl_hist_parquet=msl_hist_pq if msl_hist_pq.is_file() else None,
                     top_k=int(ret_cfg.get("top_k", 80)),
+                    tier1_km=float(ret_cfg.get("tier1_km", 150.0)),
+                    tier23_km=float(ret_cfg.get("tier23_km", 500.0)),
+                    max_elev_diff_m=float(hard_cfg.get("max_elev_diff_m", 500.0)),
+                    max_rix_diff=float(hard_cfg.get("max_rix_diff", 0.3)),
+                    max_water_diff=float(hard_cfg.get("max_water_diff", 0.4)),
                     rel_margin=float(cor_cfg.get("rel_margin", 1.0)),
                     max_k=int(cor_cfg.get("max_k", 25)),
+                    wind_idw_power=float(cor_cfg.get("wind_idw_power", 1.0)),
+                    n_splits=int(ltr_cfg.get("n_splits", 5)),
                     n_estimators=int(ltr_cfg.get("n_estimators", 200)),
                     learning_rate=float(ltr_cfg.get("learning_rate", 0.05)),
+                    max_depth=int(ltr_cfg.get("max_depth", 6)),
+                    num_leaves=int(ltr_cfg.get("num_leaves", 31)),
                     max_train_queries=int(ltr_cfg.get("max_train_queries", 80000)),
                     n_jobs=args.n_jobs,
                 )

@@ -38,7 +38,9 @@ def adaptive_neighbor_weights(
         K(q) = {best candidate} U {i : s_{q,i} <= s_min + rel_margin * spread, rank < max_k}
 
     - `idw_power == 0.0`: verbatim unweighted arithmetic mean (Paper Eq. 5 default).
-    - `idw_power > 0.0`: inverse-distance-weighted mean (Paper §3.5 wind neighbor averages).
+    - `idw_power > 0.0`: inverse-distance-weighted mean over `d_sorted`. Note that
+      `ExactNumpyBackend` stores squared Euclidean distance (`||x_i - x_q||_2^2`), so
+      `d_sorted ** (-idw_power)` corresponds to Euclidean distance raised to `-2 * idw_power`.
     """
     k = s_sorted.shape[1]
     ranks = np.arange(k)[None, :]

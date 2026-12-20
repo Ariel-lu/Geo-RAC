@@ -16,6 +16,12 @@ SEVEN_DAYS_S = 7 * 86400
 TWO_WEEKS_S = 14 * 86400
 
 
+def to_utc_seconds(series: pd.Series) -> np.ndarray:
+    """Convert any pandas datetime/string series to integer UTC epoch seconds (ns/us-safe)."""
+    dt = pd.to_datetime(series, utc=True)
+    return (dt.dt.as_unit("ns").astype("int64") // 10**9).to_numpy(dtype=np.int64)
+
+
 def build_four_tier_pools(
     query_sids: list[str],
     archive_sids: list[str],
@@ -113,8 +119,16 @@ def extract_retrieval_vectors(
     parquet_path: Path,
     var: str,
     wind_norm_stats: dict[str, tuple[float, float]] | None = None,
-) -> tuple[np.ndarray, dict[str, tuple[float, float]] | None]:
-    """Extract 81-dim scalar or 243-dim normalized joint wind+T2M retrieval vectors (§3.2)."""
+    *,
+    allow_fit_stats: bool = True,
+    expected_wind_mode: str | None = None,
+) -> tuple[np.ndarray, dict[str, tuple[float, float]] | None, str]:
+    """Extract 81-dim scalar or 243-dim normalized joint wind+T2M retrieval vectors (§3.2).
+
+    Returns `(vectors, wind_norm_stats, mode)` where `mode` is `"scalar"`, `"precomputed"`,
+    or `"raw_patches"`. When `allow_fit_stats=False` (evaluation stage), refuses to estimate
+    wind normalization statistics from test inputs or mix incompatible vector modes.
+    """
     pf = pq.ParquetFile(parquet_path)
     schema = set(pf.schema_arrow.names)
 
@@ -127,19 +141,35 @@ def extract_retrieval_vectors(
                 for x in batch.to_pandas()[col]
             ])
             parts.append(np.where(np.isfinite(arr), arr, 0.0))
-        return np.vstack(parts).astype(np.float32), None
+        return np.vstack(parts).astype(np.float32), None, "scalar"
 
+    has_precomputed = False
     if "joint_vec_wind_t2m_9x9" in schema:
         b0 = next(pf.iter_batches(batch_size=1, columns=["joint_vec_wind_t2m_9x9"])).to_pandas()["joint_vec_wind_t2m_9x9"].iloc[0]
-        if b0 is not None and len(b0) == 243:
-            parts = []
-            for batch in pf.iter_batches(batch_size=65536, columns=["joint_vec_wind_t2m_9x9"]):
-                arr = np.vstack([
-                    np.asarray(x, dtype=np.float32).ravel()[:243] if x is not None and len(x) >= 243 else np.zeros(243, dtype=np.float32)
-                    for x in batch.to_pandas()["joint_vec_wind_t2m_9x9"]
-                ])
-                parts.append(np.where(np.isfinite(arr), arr, 0.0))
-            return np.vstack(parts).astype(np.float32), wind_norm_stats
+        has_precomputed = (b0 is not None and len(b0) == 243)
+
+    if has_precomputed and expected_wind_mode != "raw_patches":
+        if (not allow_fit_stats) and expected_wind_mode == "raw_patches":
+            raise ValueError("Incompatible wind vector mode: archive used raw_patches but test supplied precomputed vectors.")
+        parts = []
+        for batch in pf.iter_batches(batch_size=65536, columns=["joint_vec_wind_t2m_9x9"]):
+            arr = np.vstack([
+                np.asarray(x, dtype=np.float32).ravel()[:243] if x is not None and len(x) >= 243 else np.zeros(243, dtype=np.float32)
+                for x in batch.to_pandas()["joint_vec_wind_t2m_9x9"]
+            ])
+            parts.append(np.where(np.isfinite(arr), arr, 0.0))
+        return np.vstack(parts).astype(np.float32), wind_norm_stats, "precomputed"
+
+    if (not allow_fit_stats) and expected_wind_mode == "precomputed":
+        raise ValueError(
+            "Incompatible wind vector mode: historical archive used precomputed `joint_vec_wind_t2m_9x9` "
+            "without raw normalization statistics, so test data cannot fall back to raw patches."
+        )
+    if (not allow_fit_stats) and wind_norm_stats is None:
+        raise ValueError(
+            "Frozen archive `wind_norm_stats` are required during evaluation; "
+            "refusing to estimate normalization statistics from test inputs."
+        )
 
     cols = ["patch_u10_9x9", "patch_v10_9x9", "patch_t2m_9x9"]
     raw_channels: dict[str, list[np.ndarray]] = {c: [] for c in cols}
@@ -166,7 +196,7 @@ def extract_retrieval_vectors(
     for pfx, c in zip(("patch_u10", "patch_v10", "patch_t2m"), cols):
         mean, std = wind_norm_stats[pfx]
         segs.append(((stacked[c] - mean) / std).astype(np.float32))
-    return np.hstack(segs).astype(np.float32), wind_norm_stats
+    return np.hstack(segs).astype(np.float32), wind_norm_stats, "raw_patches"
 
 
 def retrieve_candidates(
@@ -223,8 +253,8 @@ def retrieve_candidates(
 
     q_dt = pd.to_datetime(df_q["valid_time"], utc=True)
     h_dt = pd.to_datetime(df_h["valid_time"], utc=True)
-    q_vt = (q_dt.astype("int64") // 10**9).to_numpy()
-    h_vt = (h_dt.astype("int64") // 10**9).to_numpy()
+    q_vt = to_utc_seconds(df_q["valid_time"])
+    h_vt = to_utc_seconds(df_h["valid_time"])
     h_min_vt = int(h_vt.min())
     h_block_all = ((h_vt - h_min_vt) // TWO_WEEKS_S).astype(np.int32)
     h_doy = h_dt.dt.dayofyear.to_numpy(dtype=np.int16)

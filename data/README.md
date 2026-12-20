@@ -47,6 +47,11 @@ python examples/synthetic_demo.py
 
 ## 3. Parquet File Schemas
 
+### Upstream Data Preparation Contract (Performed Before Ingestion)
+- **Timestamps**: Stored as UTC (`timestamp[ns, utc]` or `timestamp[us, utc]`; both precisions are normalized internally to UTC epoch seconds).
+- **Time windows & station splits**: Historical archive covers `2025-01-01` to `2025-08-24` (266 stations); held-out test window covers `2026-06-24` to `2026-09-27` (266 warm-start stations overlapping the archive, 1,900 disjoint cold-start stations).
+- **Temporal matching, deduplication & QC**: Station observations are paired to gridded fields within a `±5 min` tolerance, deduplicated by `(station_id, valid_time)`, and quality-controlled upstream prior to Parquet export.
+
 ### Scalar Files (`t2m`, `msl`)
 | Column | Type | Description |
 | :--- | :--- | :--- |

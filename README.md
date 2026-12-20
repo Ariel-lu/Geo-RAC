@@ -1,10 +1,9 @@
 # Geo-RAC: Geography-Aware Retrieval-Augmented Correction for Zero-Shot Downscaling of AI Weather Forecasts
 
-[![Conference](https://img.shields.io/badge/KDD-2027%20Accepted-blue.svg)](https://kdd.org/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-yellow.svg)](https://www.python.org/)
 
-Official **Reference Implementation** for the KDD 2027 paper:
+Official **Reference Implementation** of **Geo-RAC**:
 
 > **Geo-RAC: Geography-Aware Retrieval-Augmented Correction for Zero-Shot Downscaling of AI Weather Forecasts**  
 > Yaxin Song, Nanxi Chen\*, Mingxuan Zhao, Xilei Lu, Mingyuan Zhang, Cheng Deng, Zexing Tao, Haodong Liu, and Lingbo Li.  
@@ -12,28 +11,28 @@ Official **Reference Implementation** for the KDD 2027 paper:
 
 ---
 
-## Overview
+## Scope of This Reference Implementation
 
-**Geo-RAC** shifts station-level meteorological downscaling from parameter-absorbed black-box regression to **explicitly retrieved, case-level traceable analog correction**:
+This repository provides the official reference implementation of Geo-RAC. It illustrates the core retrieval, reranking, and correction procedures using representative default settings and a NumPy retrieval backend. The released configuration is intended for method inspection and experimentation. Exact reproduction of the paper's benchmark scores requires the corresponding evaluation data and experimental settings. Restricted station observations are not redistributed.
 
-1. **Query & Terrain Representation (§3.1–3.2, Eq. 1)**: Encodes each station with a 15-dimensional terrain ontology $\mathbf{g}_s$ and extracts local $9 \times 9$ meteorological forecast patches (81-dim for `T2M`/`MSL`, 243-dim normalized joint `[U10, V10, T2M]` for wind).
+### Implementation Notes & Explicit Scope Differences
+- **Retrieval backend & distance metric**: Defaults to exact batched squared-L2 retrieval via `georac/backends/numpy_backend.py` (`||x_i - x_q||_2^2`), which requires no external vector-database service; an optional `MilvusBackend` HNSW adapter (`georac/backends/milvus_backend.py`) is provided for deployment integration. In wind IDW weighting (`wind_idw_power`), raising squared L2 distance to `-p` corresponds to Euclidean distance raised to `-2p`.
+- **Meteorological reranking descriptors**: Uses $9 \times 9$ local spatial patch summary/gradient features across all channels plus query-vs-candidate MSL-gradient similarity. No separate $15 \times 15$ synoptic patch input is required or included in this reference release.
+- **Geographic feature scaling**: Continuous terrain descriptors are Min-Max normalized from historical archive statistics when computing soft geographic distance $\phi$ (Tier 2–4). Hard ontology filters (`Δelev <= 500 m`, `ΔRIX <= 0.3`, `Δwater <= 0.4`) and the tree-based LightGBM ranker operate on physical scales (monotonic linear scaling is invariant for decision trees).
+- **Default hyperparameters**: Uses representative single-pass defaults (`configs/default_hres.yaml`, `configs/default_fengwu.yaml`) without exhaustive production hyperparameter grid search.
+
+---
+
+## Framework Overview
+
+1. **Query & Terrain Representation (§3.1–3.2, Eq. 1)**: Encodes each station with a 15-dimensional terrain ontology $\mathbf{g}_s$ and extracts local $9 \times 9$ forecast patches (81-dim for `T2M`/`MSL`, 243-dim archive-normalized joint `[U10, V10, T2M]` for wind).
 2. **Four-Tier Geography-Aware Retrieval (§3.3, Eqs. 2–3, Table 1)**:
    - *Warm-start*: Same-station historical retrieval with $\pm 7$-day exclusion during training.
    - *Zero-shot cold-start*: Progressive four-tier cascade (`Tier 1 ≤ 150 km` → `Tier 2 ≤ 500 km + hard ontology filter` → `Tier 3 ≤ 500 km soft terrain distance φ` → `Tier 4 national ontology twins`; empty pools fall back to raw forecasts per §3.6).
 3. **Learned Cross-Station Reranking & Analytical Correction (§3.4–3.5, Eqs. 4–9)**:
-   - 5-fold GroupKFold pointwise LightGBM reranker with per-fold feature/label isolation.
+   - 5-fold GroupKFold pointwise LightGBM reranker (absolute observation error for scalars; Euclidean 2D vector observation error for wind) with per-fold feature and label isolation.
    - Adaptive neighbor selection ($\min K = 1$, relative margin $\Delta$, cap $K_{\max}$).
-   - Variable-specific analytical correction: unweighted residual transfer (Eq. 5) for `T2M`/`MSL`, and two-stage direction blending + orthogonal along-/cross-stream component rescaling (Eqs. 6–9) for `U10`/`V10`.
-
----
-
-## Scope of This Reference Implementation
-
-This repository provides a **clean, canonical, paper-verbatim reference implementation** designed for readability, community auditing, and zero-dependency reproducibility:
-
-- **Exact Paper Equations**: Implements Eq. 1 (15-dim ontology), Eqs. 2–3 (four-tier cascade), Eq. 4 (5-fold GroupKFold LTR), Eq. 5 (unweighted arithmetic residual transfer), Eqs. 6–9 (orthogonal wind correction), and §3.6 physical two-stage `fit` → `eval` freezing.
-- **Canonical Default Hyperparameters**: Uses clean default hyperparameters (`configs/default_hres.yaml`, `configs/default_fengwu.yaml`) without production-specific exhaustive grid search or deployment heuristics, so exact numbers on custom datasets may vary slightly from the tuned benchmark tables in the paper.
-- **Pluggable Vector Backends**: Defaults to a zero-dependency exact NumPy L2 backend (`georac/backends/numpy_backend.py`) for instant reproducibility, while providing an optional `MilvusBackend` adapter (`georac/backends/milvus_backend.py`) matching the Milvus HNSW deployment described in §3.2 and §4.1.
+   - Analytical correction: unweighted residual transfer (Eq. 5) for `T2M`/`MSL`, and two-stage direction blending + orthogonal along-/cross-stream component rescaling (Eqs. 6–9) for `U10`/`V10`.
 
 ---
 
@@ -53,9 +52,9 @@ pip install -e ".[dev]"      # For running pytest suite
 
 ---
 
-## Quickstart (Zero-Data Synthetic Demo)
+## Quickstart (Synthetic Demo & Tests)
 
-Verify the complete two-stage pipeline (`Fit & Freeze` → `Blind Eval`) across both warm-start and disjoint cold-start protocols (`T2M` and `Wind`) in under 15 seconds:
+Verify the complete two-stage pipeline (`Fit & Freeze` → `Blind Eval`) across both warm-start and disjoint cold-start protocols (`T2M`, `MSL`, and `Wind`) on synthetic data:
 
 ```bash
 python examples/synthetic_demo.py
@@ -68,7 +67,7 @@ pytest -v
 
 ---
 
-## Running on Real Datasets
+## Running on Custom Datasets
 
 Prepare your dataset following [`data/README.md`](data/README.md), then execute the physical two-stage protocol:
 
@@ -96,12 +95,12 @@ python scripts/run_georac.py \
 ```text
 Geo-RAC/
 ├── configs/
-│   ├── default_hres.yaml          # Canonical HRES configuration
-│   └── default_fengwu.yaml        # Canonical FengWu configuration
+│   ├── default_hres.yaml          # Representative HRES configuration
+│   └── default_fengwu.yaml        # Representative FengWu configuration
 ├── data/
-│   └── README.md                  # Public data sources & Parquet/JSON schemas
+│   └── README.md                  # Public data sources & Parquet/JSON data contract
 ├── examples/
-│   └── synthetic_demo.py          # Zero-data 1-click end-to-end demo
+│   └── synthetic_demo.py          # Synthetic end-to-end demo (T2M, MSL, Wind)
 ├── georac/
 │   ├── ontology.py                # Eq. 1 15-dim terrain ontology & §3.1 normalization
 │   ├── retrieval.py               # Eqs. 2-3 four-tier cascade & retrieval orchestration
@@ -110,13 +109,13 @@ Geo-RAC/
 │   ├── pipeline.py                # §3.6 two-stage fit/freeze -> blind eval
 │   └── backends/
 │       ├── base.py                # Abstract VectorBackend interface
-│       ├── numpy_backend.py       # Default zero-dependency exact L2 backend
+│       ├── numpy_backend.py       # Default exact squared-L2 backend
 │       └── milvus_backend.py      # Optional Milvus HNSW adapter
 ├── scripts/
 │   └── run_georac.py              # CLI entrypoint
 ├── tests/
-│   └── test_georac.py             # Unit tests (cascade, self-exclusion, Eqs. 5-9)
-├── LICENSE                        # Apache-2.0
+│   └── test_georac.py             # Unit & regression tests
+├── LICENSE                        # Apache-2.0 (full official text)
 ├── pyproject.toml
 └── requirements.txt
 ```
@@ -124,8 +123,6 @@ Geo-RAC/
 ---
 
 ## Citation
-
-If you find this repository helpful in your research, please cite:
 
 ```bibtex
 @inproceedings{song2027georac,

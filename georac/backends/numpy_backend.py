@@ -1,4 +1,4 @@
-"""Zero-dependency exact batched L2 vector backend (default in reference implementation)."""
+"""Exact batched squared-L2 vector backend (default in reference implementation)."""
 from __future__ import annotations
 
 import numpy as np

@@ -29,7 +29,7 @@ class MilvusBackend(VectorBackend):
         except ImportError as exc:
             raise ImportError(
                 "MilvusBackend requires `pymilvus>=2.4.0`. Install it via `pip install pymilvus` "
-                "or use the default zero-dependency `ExactNumpyBackend`."
+                "or use the default `ExactNumpyBackend`."
             ) from exc
 
         kwargs: dict[str, Any] = {"uri": uri, "db_name": db_name}

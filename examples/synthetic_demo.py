@@ -128,7 +128,7 @@ def main() -> int:
 
         print("=== Geo-RAC Synthetic End-to-End Demo ===")
         for split in ("warm", "cold"):
-            for var in ("t2m", "wind"):
+            for var in ("t2m", "msl", "wind"):
                 hist_pq = data_root / "demo" / "history" / f"history_{var}_direct.parquet"
                 msl_h = data_root / "demo" / "history" / "history_msl_direct.parquet"
                 test_name = f"test_{var}_direct.parquet" if split == "warm" else f"test_{var}_coldstart.parquet"

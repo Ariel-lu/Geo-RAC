@@ -1,4 +1,4 @@
-# Canonical Paper-Verbatim Configuration — FengWu AI Weather Forecasts
+# Representative Default Configuration — FengWu AI Weather Forecasts
 source: fengwu
 splits:
   - warm

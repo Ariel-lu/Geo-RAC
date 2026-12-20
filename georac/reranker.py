@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 from sklearn.model_selection import GroupKFold
 
 from georac.ontology import haversine_km
+from georac.retrieval import to_utc_seconds
 
 
 def extract_patch_features(parquet_path: Path, var: str) -> np.ndarray:
@@ -58,7 +59,7 @@ def load_msl_gradient(df: pd.DataFrame, msl_parquet: Path | None) -> np.ndarray:
         return np.zeros((len(df), 3), dtype=np.float32)
     msl_keys = pd.read_parquet(msl_parquet, columns=["station_id", "valid_time"])
     msl_keys["station_id"] = msl_keys["station_id"].astype(str)
-    msl_keys["vt_s"] = pd.to_datetime(msl_keys["valid_time"], utc=True).astype("int64") // 10**9
+    msl_keys["vt_s"] = to_utc_seconds(msl_keys["valid_time"])
     msl_keys["gx"] = msl_pp[:, 4]
     msl_keys["gy"] = msl_pp[:, 5]
     msl_keys["gmag"] = msl_pp[:, 6]
@@ -66,7 +67,7 @@ def load_msl_gradient(df: pd.DataFrame, msl_parquet: Path | None) -> np.ndarray:
 
     q_df = pd.DataFrame({
         "station_id": df["station_id"].astype(str).to_numpy(),
-        "vt_s": (pd.to_datetime(df["valid_time"], utc=True).astype("int64") // 10**9).to_numpy(),
+        "vt_s": to_utc_seconds(df["valid_time"]),
     })
     merged = q_df.merge(msl_keys[["station_id", "vt_s", "gx", "gy", "gmag"]], on=["station_id", "vt_s"], how="left")
     arr = merged[["gx", "gy", "gmag"]].to_numpy(dtype=np.float32)
@@ -158,8 +159,11 @@ def build_ltr_features(
         q_pred = df[f"pred_{var}"].to_numpy(dtype=np.float32)
         nb_p, nb_b, nb_o = hits["nb_pred"][qi_2d, rk_2d], hits["nb_bias"][qi_2d, rk_2d], hits["nb_obs"][qi_2d, rk_2d]
         qp = q_pred[qi_2d]
-        med_b = np.nanmedian(np.where(valid, hits["nb_bias"], np.nan), axis=1).astype(np.float32)
-        med_o = np.nanmedian(np.where(valid, hits["nb_obs"], np.nan), axis=1).astype(np.float32)
+        med_b = np.zeros(len(df), dtype=np.float32)
+        med_o = np.zeros(len(df), dtype=np.float32)
+        if has_row.any():
+            med_b[has_row] = np.nanmedian(np.where(valid[has_row], hits["nb_bias"][has_row], np.nan), axis=1).astype(np.float32)
+            med_o[has_row] = np.nanmedian(np.where(valid[has_row], hits["nb_obs"][has_row], np.nan), axis=1).astype(np.float32)
         feats.extend([
             qp, nb_p, nb_p - qp, np.abs(nb_p - qp), nb_b, np.abs(nb_b),
             nb_o - qp, np.abs(nb_o - qp), np.abs(nb_b - med_b[qi_2d]), np.abs(nb_o - med_o[qi_2d]),
